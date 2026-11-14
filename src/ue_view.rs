@@ -386,6 +386,16 @@ impl UeView {
                     let r = ue.proc.write(loc + boff, &[nb]);
                     crate::log!("UE toggle {path} -> {v} : {}", if r.is_ok() { "OK" } else { "FAILED" });
                 }
+                // Whole-byte bools can be table entries (Byte, 0/1); packed bitfields can't.
+                if mask == 0xFF && boff == 0 && ui.small_button("＋").on_hover_text("Add to cheat table (as a 0/1 byte)").clicked() {
+                    let segs: Vec<&str> = path.split('.').collect();
+                    self.adds.push(AddRequest {
+                        desc: segs[segs.len().saturating_sub(3)..].join("."),
+                        ty: ValueType::Byte,
+                        address: ctx.addr_expr(),
+                        offsets: offs.iter().map(|o| format!("{o:X}")).collect(),
+                    });
+                }
             });
         } else if let Some(ty) = value_type(p) {
             self.value_row(ui, ctx, loc, ty, offs, path, label, kind);
@@ -946,7 +956,14 @@ impl UeCtx {
         let UNode::Leaf { prop, offs, .. } = self.resolve(path)? else {
             return Err(format!("{path} is not a single value"));
         };
-        let ty = value_type(&prop).ok_or_else(|| format!("{} can't be a table entry yet", prop.kind))?;
+        let ty = if prop.kind == "BoolProperty" {
+            match self.ue.bool_info(&prop) {
+                (0, 0xFF) => ValueType::Byte, // whole-byte bool: 0/1
+                _ => return Err("this bool is a packed bit-flag; it can be written with ue_write but not added as a table entry".into()),
+            }
+        } else {
+            value_type(&prop).ok_or_else(|| format!("{} can't be a table entry yet", prop.kind))?
+        };
         Ok((ty, self.c().addr_expr(), offs.iter().map(|o| format!("{o:X}")).collect()))
     }
 

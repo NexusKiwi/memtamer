@@ -3,6 +3,7 @@ mod app;
 mod ct;
 mod games;
 mod guard;
+mod hotkeys;
 #[macro_use]
 mod log;
 mod mem;

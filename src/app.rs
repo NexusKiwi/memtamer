@@ -83,6 +83,80 @@ struct Entry {
     renaming: Option<String>,
     /// Verbatim XML for table entries we can't run, kept for saving.
     raw: Option<String>,
+    hotkeys: Vec<Hotkey>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum HkAction {
+    ToggleFreeze,
+    Set(String),
+    Toggle(String, String),
+    Add(String),
+}
+
+#[derive(Clone, Debug)]
+struct Hotkey {
+    action: HkAction,
+    /// XDG trigger we asked for, e.g. "CTRL+F1".
+    trigger: String,
+    /// What the desktop actually assigned (shown to the user).
+    assigned: String,
+}
+
+impl Hotkey {
+    fn label(&self) -> String {
+        match &self.action {
+            HkAction::ToggleFreeze => "toggle freeze".into(),
+            HkAction::Set(v) => format!("set {v}"),
+            HkAction::Toggle(a, b) => format!("toggle {a}/{b}"),
+            HkAction::Add(v) if v.starts_with('-') => format!("decrease by {}", &v[1..]),
+            HkAction::Add(v) => format!("increase by {v}"),
+        }
+    }
+
+    fn keys(&self) -> String {
+        if self.assigned.is_empty() { format!("{} (not confirmed)", self.trigger) } else { self.assigned.clone() }
+    }
+
+    fn to_ct(&self) -> ct::CtHotkey {
+        let keys = crate::hotkeys::trigger_to_vks(&self.trigger);
+        match &self.action {
+            HkAction::ToggleFreeze => ct::CtHotkey { action: "Toggle Activation".into(), keys, ..Default::default() },
+            HkAction::Set(v) => ct::CtHotkey { action: "Set Value".into(), keys, value: Some(v.clone()), ..Default::default() },
+            HkAction::Add(v) if v.starts_with('-') => {
+                ct::CtHotkey { action: "Decrease Value".into(), keys, value: Some(v[1..].to_string()), ..Default::default() }
+            }
+            HkAction::Add(v) => ct::CtHotkey { action: "Increase Value".into(), keys, value: Some(v.clone()), ..Default::default() },
+            HkAction::Toggle(a, b) => {
+                ct::CtHotkey { action: "memtamer Toggle Value".into(), keys, value: Some(a.clone()), value_b: Some(b.clone()) }
+            }
+        }
+    }
+
+    fn from_ct(h: &ct::CtHotkey) -> Option<Self> {
+        let trigger = crate::hotkeys::vks_to_trigger(&h.keys)?;
+        let v = || h.value.clone().unwrap_or_default();
+        let action = match h.action.as_str() {
+            "Toggle Activation" | "Activate" | "Toggle Activation (freeze)" => HkAction::ToggleFreeze,
+            "Set Value" => HkAction::Set(v()),
+            "Increase Value" => HkAction::Add(v()),
+            "Decrease Value" => HkAction::Add(format!("-{}", v())),
+            "memtamer Toggle Value" => HkAction::Toggle(v(), h.value_b.clone().unwrap_or_default()),
+            _ => return None,
+        };
+        Some(Hotkey { action, trigger, assigned: String::new() })
+    }
+}
+
+struct HkEditor {
+    entry_id: u64,
+    action: usize,
+    v1: String,
+    v2: String,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    key: usize,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -160,6 +234,11 @@ pub struct App {
     agent_auto_write: bool,
     pending: Vec<PendingWrite>,
     agent_scan: Option<(ValueType, Results)>,
+
+    // global hotkeys
+    hk: Option<crate::hotkeys::Hotkeys>,
+    hk_dirty_since: Option<Instant>,
+    hk_editor: Option<HkEditor>,
 }
 
 enum WriteTarget {
@@ -220,7 +299,11 @@ impl App {
             agent_auto_write: false,
             pending: Vec::new(),
             agent_scan: None,
+            hk: None,
+            hk_dirty_since: None,
+            hk_editor: None,
         };
+        app.hk = Some(crate::hotkeys::start(app.agent_wake.clone()));
         app.agent_rx = crate::agent::start_server(app.agent_wake.clone());
         if autosave_path().exists() {
             app.load_ptr_file(&autosave_path());
@@ -273,7 +356,7 @@ impl App {
     }
 
     fn add_entry(&mut self, desc: String, depth: usize, kind: EntryKind) {
-        self.entries.push(Entry { id: self.next_id, desc, depth, kind, frozen: false, edit: None, renaming: None, raw: None });
+        self.entries.push(Entry { id: self.next_id, desc, depth, kind, frozen: false, edit: None, renaming: None, raw: None, hotkeys: Vec::new() });
         self.next_id += 1;
     }
 
@@ -283,6 +366,7 @@ impl App {
                 let (mut ok, mut skipped) = (0, 0);
                 for e in list {
                     let raw = e.raw.clone();
+                    let hks: Vec<Hotkey> = e.hotkeys.iter().filter_map(Hotkey::from_ct).collect();
                     let kind = match e.kind {
                         Kind::Value(ty) => {
                             ok += 1;
@@ -299,7 +383,12 @@ impl App {
                         }
                     };
                     self.add_entry(e.desc, e.depth, kind);
-                    self.entries.last_mut().unwrap().raw = raw;
+                    let last = self.entries.last_mut().unwrap();
+                    last.raw = raw;
+                    if !hks.is_empty() && matches!(last.kind, EntryKind::Value { .. }) {
+                        last.hotkeys = hks;
+                        self.hk_dirty_since = Some(Instant::now());
+                    }
                 }
                 self.table_path = Some(path.to_path_buf());
                 self.status = format!(
@@ -414,6 +503,7 @@ impl App {
                 let _ = r.reply.send(res);
             }
         }
+        self.hotkey_tick();
         // Dropped .CT files.
         let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>());
         for p in dropped {
@@ -688,7 +778,7 @@ impl App {
                     (EntryKind::Group, _) => ct::SaveKind::Group,
                     (EntryKind::Note(_), None) => return None,
                 };
-                Some(ct::SaveEntry { desc: &e.desc, depth: e.depth, kind })
+                Some(ct::SaveEntry { desc: &e.desc, depth: e.depth, kind, hotkeys: e.hotkeys.iter().map(Hotkey::to_ct).collect() })
             })
             .collect();
         let n = list.len();
@@ -942,6 +1032,7 @@ impl App {
         let proc = self.proc.clone();
         let mut remove = None;
         let mut ptr_req: Option<(u64, ValueType, String)> = None;
+        let mut hk_open: Option<u64> = None;
         let mut freeze_changes: Vec<(u64, Option<FreezeTarget>)> = Vec::new();
         let mut status = None;
 
@@ -1067,6 +1158,19 @@ impl App {
                                 ptr_req = Some((*a, ty, e.desc.clone()));
                             }
                         }
+                        let hk_label = if e.hotkeys.is_empty() {
+                            "⌨".to_string()
+                        } else {
+                            format!("⌨ {}", e.hotkeys.iter().map(|h| h.keys().to_string()).collect::<Vec<_>>().join(", "))
+                        };
+                        let tip = if e.hotkeys.is_empty() {
+                            "Add a global hotkey".to_string()
+                        } else {
+                            e.hotkeys.iter().map(|h| format!("{} → {}", h.keys(), h.label())).collect::<Vec<_>>().join("\n")
+                        };
+                        if ui.small_button(hk_label).on_hover_text(tip).clicked() {
+                            hk_open = Some(e.id);
+                        }
                         if ui.small_button("✖").on_hover_text("Remove").clicked() {
                             remove = Some(e.id);
                         }
@@ -1094,6 +1198,13 @@ impl App {
         drop(f);
         if let Some(s) = status {
             self.status = s;
+        }
+        if let Some(id) = hk_open {
+            self.hk_editor = Some(HkEditor { entry_id: id, action: 0, v1: String::new(), v2: String::new(), ctrl: false, shift: false, alt: false, key: 0 });
+        }
+        if let Some(id) = remove {
+            let _ = id;
+            self.hk_dirty_since = Some(Instant::now());
         }
         if let Some((a, ty, desc)) = ptr_req {
             self.ptr_target = format!("{a:X}");
@@ -1144,6 +1255,7 @@ impl eframe::App for App {
         self.tick(&ctx);
 
         self.approval_window(&ctx);
+        self.hotkey_window(&ctx);
         let locked = crate::guard::locked();
         egui::Panel::top("top").show(ui, |ui| {
             if locked {
@@ -1466,5 +1578,268 @@ impl App {
             }
             other => Err(format!("unknown tool '{other}'")),
         })
+    }
+}
+
+// ---------------------------------------------------------------- hotkeys
+
+fn hk_id(e: &Entry, i: usize, h: &Hotkey) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut st = std::collections::hash_map::DefaultHasher::new();
+    e.desc.hash(&mut st);
+    if let EntryKind::Value { address, offsets, .. } = &e.kind {
+        address.hash(&mut st);
+        offsets.hash(&mut st);
+    }
+    i.hash(&mut st);
+    h.label().hash(&mut st);
+    // The key is part of the identity: KDE remembers shortcuts by id and won't
+    // re-ask (or apply a new preferred key) for an id it already knows.
+    h.trigger.hash(&mut st);
+    format!("mt{:016x}", st.finish())
+}
+
+impl App {
+    fn shortcut_list(&self) -> Vec<crate::hotkeys::Shortcut> {
+        let mut out = Vec::new();
+        for e in &self.entries {
+            for (i, h) in e.hotkeys.iter().enumerate() {
+                out.push(crate::hotkeys::Shortcut {
+                    id: hk_id(e, i, h),
+                    description: format!("{} — {}", e.desc, h.label()),
+                    trigger: h.trigger.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    fn hotkey_tick(&mut self) {
+        // Register changes with the desktop shortly after the last edit.
+        if self.hk_dirty_since.is_some_and(|t| t.elapsed() > Duration::from_millis(800)) {
+            self.hk_dirty_since = None;
+            let list = self.shortcut_list();
+            if let Some(hk) = &self.hk {
+                crate::log!("hotkeys: binding {} shortcut(s): {}", list.len(), list.iter().map(|s| format!("{}={}", s.trigger, s.description)).collect::<Vec<_>>().join("; "));
+                let _ = hk.cmd.send(crate::hotkeys::Cmd::Bind(list));
+                self.status = "Registering hotkeys with the desktop — confirm in the dialog if one appears.".into();
+            }
+        }
+        let events: Vec<crate::hotkeys::Event> = match &self.hk {
+            Some(hk) => hk.events.try_iter().collect(),
+            None => vec![],
+        };
+        for ev in events {
+            match ev {
+                crate::hotkeys::Event::Activated(id) => {
+                    let hit = self.entries.iter().enumerate().find_map(|(ei, e)| {
+                        e.hotkeys.iter().enumerate().find(|(i, h)| hk_id(e, *i, h) == id).map(|(hi, _)| (ei, hi))
+                    });
+                    match hit {
+                        Some((ei, hi)) => self.run_hotkey(ei, hi),
+                        None => crate::log!("hotkey {id} pressed but no entry has it"),
+                    }
+                }
+                crate::hotkeys::Event::Bound(list) => {
+                    for e in &mut self.entries {
+                        let ids: Vec<String> = e.hotkeys.iter().enumerate().map(|(i, h)| hk_id(e, i, h)).collect();
+                        for (h, id) in e.hotkeys.iter_mut().zip(ids) {
+                            if let Some((_, t)) = list.iter().find(|(bid, _)| *bid == id) {
+                                h.assigned = t.clone();
+                            }
+                        }
+                    }
+                    if !list.is_empty() {
+                        crate::log!("hotkeys bound: {list:?}");
+                        let unassigned = list.iter().filter(|(_, t)| t.is_empty()).count();
+                        self.status = if unassigned > 0 {
+                            format!(
+                                "{unassigned} hotkey(s) were registered but the desktop gave them no key — open a hotkey (⌨) and click 'Open desktop shortcut settings' to set it."
+                            )
+                        } else {
+                            format!("{} hotkey(s) active.", list.len())
+                        };
+                    }
+                }
+                crate::hotkeys::Event::Error(e) => {
+                    crate::log!("hotkeys error: {e}");
+                    self.status = format!("Hotkeys: {e}");
+                }
+            }
+        }
+    }
+
+    fn run_hotkey(&mut self, ei: usize, hi: usize) {
+        let Some(proc) = self.proc.clone() else {
+            self.status = "Hotkey pressed, but memtamer isn't attached to a game.".into();
+            return;
+        };
+        let e = &self.entries[ei];
+        let EntryKind::Value { ty, address, offsets } = &e.kind else { return };
+        let (ty, address, offsets) = (*ty, address.clone(), offsets.clone());
+        let h = e.hotkeys[hi].clone();
+        let desc = e.desc.clone();
+        let id = e.id;
+        let addr = match ct::resolve(&proc, &address, &offsets) {
+            Ok(a) => a,
+            Err(err) => {
+                self.status = format!("Hotkey '{desc}': {err}");
+                return;
+            }
+        };
+        let mut cur = [0u8; 8];
+        let cur_ok = proc.read(addr, &mut cur[..ty.size()]).is_ok();
+        let new_bytes: Option<Vec<u8>> = match &h.action {
+            HkAction::ToggleFreeze => {
+                let frozen = !self.entries[ei].frozen;
+                self.entries[ei].frozen = frozen;
+                let mut f = self.freeze.lock().unwrap();
+                if frozen && cur_ok {
+                    f.targets.insert(id, FreezeTarget { address, offsets, bytes: cur[..ty.size()].to_vec() });
+                } else {
+                    f.targets.remove(&id);
+                }
+                drop(f);
+                self.status = format!("⌨ {desc}: {}", if frozen { "frozen" } else { "unfrozen" });
+                crate::log!("hotkey {} -> {desc} freeze={frozen}", h.keys());
+                None
+            }
+            HkAction::Set(v) => ty.encode(v),
+            HkAction::Toggle(a, b) => {
+                let (ea, eb) = (ty.encode(a), ty.encode(b));
+                match (ea, eb) {
+                    (Some(ea), Some(eb)) => Some(if cur_ok && cur[..ty.size()] == ea[..] { eb } else { ea }),
+                    _ => None,
+                }
+            }
+            HkAction::Add(v) => {
+                let d: f64 = v.parse().unwrap_or(0.0);
+                let now = ty.decode(&cur);
+                let next = now + d;
+                ty.encode(&if ty.is_float() { format!("{next}") } else { format!("{}", next.round() as i64) })
+            }
+        };
+        if let Some(bytes) = new_bytes {
+            match proc.write(addr, &bytes) {
+                Ok(()) => {
+                    // Keep a frozen value frozen at the new value.
+                    if let Some(t) = self.freeze.lock().unwrap().targets.get_mut(&id) {
+                        t.bytes = bytes.clone();
+                    }
+                    self.status = format!("⌨ {desc}: {} → {}", h.label(), ty.format(&bytes));
+                    crate::log!("hotkey {} -> {desc}: {} ({})", h.keys(), h.label(), ty.format(&bytes));
+                }
+                Err(err) => self.status = format!("Hotkey write failed: {err}"),
+            }
+        }
+    }
+
+    fn hotkey_window(&mut self, ctx: &egui::Context) {
+        let Some(ed) = &mut self.hk_editor else { return };
+        let Some(ei) = self.entries.iter().position(|e| e.id == ed.entry_id) else {
+            self.hk_editor = None;
+            return;
+        };
+        let mut open = true;
+        let mut remove_hk: Option<usize> = None;
+        let mut add: Option<Hotkey> = None;
+        let mut configure = false;
+        let title = format!("⌨ Hotkeys — {}", self.entries[ei].desc);
+        egui::Window::new(title).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            let e = &self.entries[ei];
+            if e.hotkeys.is_empty() {
+                ui.weak("No hotkeys yet.");
+            }
+            for (i, h) in e.hotkeys.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.monospace(h.keys());
+                    ui.label(format!("→ {}", h.label()));
+                    if ui.small_button("🗑").clicked() {
+                        remove_hk = Some(i);
+                    }
+                });
+            }
+            ui.separator();
+            ui.label("New hotkey:");
+            const ACTIONS: [&str; 5] = ["Toggle freeze", "Set value", "Toggle between two values", "Increase by", "Decrease by"];
+            egui::ComboBox::new("hk_action", "Action").selected_text(ACTIONS[ed.action]).show_ui(ui, |ui| {
+                for (i, a) in ACTIONS.iter().enumerate() {
+                    ui.selectable_value(&mut ed.action, i, *a);
+                }
+            });
+            match ed.action {
+                1 | 3 | 4 => {
+                    ui.horizontal(|ui| {
+                        ui.label("Value:");
+                        ui.add(egui::TextEdit::singleline(&mut ed.v1).desired_width(80.0));
+                    });
+                }
+                2 => {
+                    ui.horizontal(|ui| {
+                        ui.label("Values:");
+                        ui.add(egui::TextEdit::singleline(&mut ed.v1).desired_width(60.0).hint_text("on"));
+                        ui.label("/");
+                        ui.add(egui::TextEdit::singleline(&mut ed.v2).desired_width(60.0).hint_text("off"));
+                    });
+                }
+                _ => {}
+            }
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut ed.ctrl, "Ctrl");
+                ui.checkbox(&mut ed.shift, "Shift");
+                ui.checkbox(&mut ed.alt, "Alt");
+                egui::ComboBox::new("hk_key", "").selected_text(crate::hotkeys::KEYS[ed.key]).height(300.0).show_ui(ui, |ui| {
+                    for (i, k) in crate::hotkeys::KEYS.iter().enumerate() {
+                        ui.selectable_value(&mut ed.key, i, *k);
+                    }
+                });
+            });
+            if ui.button("➕ Add hotkey").clicked() {
+                let mut parts = Vec::new();
+                if ed.ctrl {
+                    parts.push("CTRL".to_string());
+                }
+                if ed.shift {
+                    parts.push("SHIFT".to_string());
+                }
+                if ed.alt {
+                    parts.push("ALT".to_string());
+                }
+                parts.push(crate::hotkeys::KEYS[ed.key].to_string());
+                let action = match ed.action {
+                    0 => Some(HkAction::ToggleFreeze),
+                    1 if !ed.v1.trim().is_empty() => Some(HkAction::Set(ed.v1.trim().into())),
+                    2 if !ed.v1.trim().is_empty() && !ed.v2.trim().is_empty() => Some(HkAction::Toggle(ed.v1.trim().into(), ed.v2.trim().into())),
+                    3 if !ed.v1.trim().is_empty() => Some(HkAction::Add(ed.v1.trim().into())),
+                    4 if !ed.v1.trim().is_empty() => Some(HkAction::Add(format!("-{}", ed.v1.trim().trim_start_matches('-')))),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    add = Some(Hotkey { action, trigger: parts.join("+"), assigned: String::new() });
+                }
+            }
+            ui.separator();
+            ui.weak("KDE asks you to confirm new shortcuts once. Keys can be changed later in System Settings → Shortcuts.");
+            if ui.button("Open desktop shortcut settings…").clicked() {
+                configure = true;
+            }
+        });
+        if let Some(i) = remove_hk {
+            self.entries[ei].hotkeys.remove(i);
+            self.hk_dirty_since = Some(Instant::now());
+        }
+        if let Some(h) = add {
+            crate::log!("hotkey added to '{}': {} -> {}", self.entries[ei].desc, h.trigger, h.label());
+            self.entries[ei].hotkeys.push(h);
+            self.hk_dirty_since = Some(Instant::now());
+        }
+        if configure {
+            if let Some(hk) = &self.hk {
+                let _ = hk.cmd.send(crate::hotkeys::Cmd::Configure);
+            }
+        }
+        if !open {
+            self.hk_editor = None;
+        }
     }
 }

@@ -1832,7 +1832,9 @@ dependencies = [
  "rayon",
  "rfd",
  "roxmltree",
+ "serde",
  "serde_json",
+ "zbus",
 ]
 
 [[package]]

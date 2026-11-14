@@ -28,6 +28,31 @@ pub struct CtEntry {
     /// Original XML of entries we can't run (scripts etc.), written back
     /// verbatim on save so nothing from a downloaded table is lost.
     pub raw: Option<String>,
+    pub hotkeys: Vec<CtHotkey>,
+}
+
+/// A Cheat Engine hotkey: action name, Windows virtual-key codes, optional values.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CtHotkey {
+    pub action: String,
+    pub keys: Vec<u32>,
+    pub value: Option<String>,
+    pub value_b: Option<String>,
+}
+
+fn parse_hotkeys(e: roxmltree::Node) -> Vec<CtHotkey> {
+    let Some(hs) = child(e, "Hotkeys") else { return vec![] };
+    hs.children()
+        .filter(|h| h.has_tag_name("Hotkey"))
+        .map(|h| CtHotkey {
+            action: text_of(h, "Action"),
+            keys: child(h, "Keys")
+                .map(|k| k.children().filter(|c| c.has_tag_name("Key")).filter_map(|c| c.text()?.trim().parse().ok()).collect())
+                .unwrap_or_default(),
+            value: child(h, "Value").and_then(|v| v.text()).map(|t| t.trim().to_string()),
+            value_b: child(h, "ValueB").and_then(|v| v.text()).map(|t| t.trim().to_string()),
+        })
+        .collect()
 }
 
 pub fn load(path: &std::path::Path) -> Result<Vec<CtEntry>> {
@@ -84,7 +109,8 @@ fn walk(src: &str, list: roxmltree::Node, depth: usize, out: &mut Vec<CtEntry>) 
             Kind::Unsupported(vt)
         };
         let raw = matches!(kind, Kind::Script | Kind::Unsupported(_)).then(|| src[e.range()].to_string());
-        out.push(CtEntry { desc, kind, address, offsets, depth, raw });
+        let hotkeys = parse_hotkeys(e);
+        out.push(CtEntry { desc, kind, address, offsets, depth, raw, hotkeys });
         if let Some(kids) = child(e, "CheatEntries") {
             walk(src, kids, depth + 1, out);
         }
@@ -235,6 +261,7 @@ pub struct SaveEntry<'a> {
     pub desc: &'a str,
     pub depth: usize,
     pub kind: SaveKind<'a>,
+    pub hotkeys: Vec<CtHotkey>,
 }
 
 fn esc(s: &str) -> String {
@@ -289,6 +316,24 @@ fn write_level(list: &[SaveEntry], i: &mut usize, depth: usize, ind: usize, id: 
                 out.push_str(&format!("{pad}    <GroupHeader>1</GroupHeader>\n"));
             }
             SaveKind::Raw(_) => unreachable!(),
+        }
+        if !e.hotkeys.is_empty() {
+            out.push_str(&format!("{pad}    <Hotkeys>\n"));
+            for (hid, h) in e.hotkeys.iter().enumerate() {
+                out.push_str(&format!("{pad}      <Hotkey>\n{pad}        <Action>{}</Action>\n{pad}        <Keys>\n", esc(&h.action)));
+                for k in &h.keys {
+                    out.push_str(&format!("{pad}          <Key>{k}</Key>\n"));
+                }
+                out.push_str(&format!("{pad}        </Keys>\n"));
+                if let Some(v) = &h.value {
+                    out.push_str(&format!("{pad}        <Value>{}</Value>\n", esc(v)));
+                }
+                if let Some(v) = &h.value_b {
+                    out.push_str(&format!("{pad}        <ValueB>{}</ValueB>\n", esc(v)));
+                }
+                out.push_str(&format!("{pad}        <ID>{hid}</ID>\n{pad}      </Hotkey>\n"));
+            }
+            out.push_str(&format!("{pad}    </Hotkeys>\n"));
         }
         if *i < list.len() && list[*i].depth > e.depth {
             out.push_str(&format!("{pad}    <CheatEntries>\n"));

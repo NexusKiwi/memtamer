@@ -22,6 +22,9 @@ It attaches to a running game, or launches a Steam game and attaches to it, with
   Unreal search, listing, reading and writing, the value scanner, and the table. Access is
   off until you tick 🤖 Agent access, and every write needs your approval. Register it with
   `claude mcp add --scope user memtamer -- /path/to/memtamer --mcp`.
+- **Global hotkeys** through the XDG GlobalShortcuts portal (KDE Plasma, GNOME 48+). Each
+  entry can have hotkeys to toggle a freeze, set a value, toggle between two values, or
+  increase/decrease a value. They are saved in `.CT` files in Cheat Engine's `<Hotkeys>` format.
 - **Logging** to `~/.local/state/memtamer/memtamer.log`, including write read-back checks.
 
 ## Rules

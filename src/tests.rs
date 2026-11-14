@@ -196,6 +196,7 @@ alloc(newmem,$1000)
                 (ct::Kind::Value(t), _) => ct::SaveKind::Value { ty: *t, address: &e.address, offsets: &e.offsets },
                 _ => ct::SaveKind::Group,
             },
+            hotkeys: e.hotkeys.clone(),
         })
         .collect();
     let xml = ct::to_xml(&save);
@@ -214,4 +215,25 @@ fn ptr_path_line_roundtrip() {
     assert_eq!(p.base_off, 0x8A9B538);
     assert_eq!(p.offsets, vec![0x2D0, 0xB0, 0x458]);
     assert_eq!(crate::ptrscan::PtrPath::from_line(&p.to_line()), Some(p));
+}
+
+#[test]
+fn hotkeys_roundtrip_and_key_names() {
+    use crate::hotkeys::{trigger_to_vks, vks_to_trigger};
+    assert_eq!(trigger_to_vks("CTRL+SHIFT+F1"), vec![0x11, 0x10, 0x70]);
+    assert_eq!(vks_to_trigger(&[0x11, 0x70]).as_deref(), Some("CTRL+F1"));
+    assert_eq!(vks_to_trigger(&[0x60 + 5]).as_deref(), Some("KP_5"));
+    assert_eq!(vks_to_trigger(&[0x12, 0x47]).as_deref(), Some("ALT+g"));
+    let xml = r#"<?xml version="1.0"?><CheatTable><CheatEntries><CheatEntry><ID>0</ID><Description>"HP"</Description>
+      <VariableType>Float</VariableType><Address>1000</Address>
+      <Hotkeys><Hotkey><Action>Set Value</Action><Keys><Key>17</Key><Key>112</Key></Keys><Value>100</Value><ID>0</ID></Hotkey>
+      <Hotkey><Action>Toggle Activation</Action><Keys><Key>113</Key></Keys><ID>1</ID></Hotkey></Hotkeys>
+      </CheatEntry></CheatEntries></CheatTable>"#;
+    let e = ct::parse(xml).unwrap();
+    assert_eq!(e[0].hotkeys.len(), 2);
+    assert_eq!(e[0].hotkeys[0].keys, vec![17, 112]);
+    assert_eq!(e[0].hotkeys[0].value.as_deref(), Some("100"));
+    let save = vec![ct::SaveEntry { desc: "HP", depth: 0, kind: ct::SaveKind::Value { ty: ValueType::F32, address: "1000", offsets: &[] }, hotkeys: e[0].hotkeys.clone() }];
+    let back = ct::parse(&ct::to_xml(&save)).unwrap();
+    assert_eq!(back[0].hotkeys, e[0].hotkeys);
 }
