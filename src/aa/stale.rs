@@ -251,15 +251,15 @@ pub fn norm(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
 }
 
-/// Every reflected property in the game: normalized name → (struct, name, offset).
+/// Every reflected property in the game: normalized name → (struct, name, offset, size).
 #[derive(Default)]
 pub struct FieldIndex {
-    by_name: HashMap<String, Vec<(String, String, u64)>>,
+    by_name: HashMap<String, Vec<(String, String, u64, u64)>>,
 }
 
 impl FieldIndex {
-    pub fn insert(&mut self, owner: &str, name: &str, offset: u64) {
-        self.by_name.entry(norm(name)).or_default().push((owner.to_string(), name.to_string(), offset));
+    pub fn insert(&mut self, owner: &str, name: &str, offset: u64, size: u64) {
+        self.by_name.entry(norm(name)).or_default().push((owner.to_string(), name.to_string(), offset, size));
     }
 
     pub fn len(&self) -> usize {
@@ -277,7 +277,7 @@ impl FieldIndex {
             }
             let owner = ue.obj_name(o).unwrap_or_default();
             for p in ue.own_props(o) {
-                ix.insert(&owner, &p.name, p.offset);
+                ix.insert(&owner, &p.name, p.offset, p.elem_size as u64 * p.array_dim.max(1) as u64);
             }
         }
         ix
@@ -289,10 +289,14 @@ pub fn check_fields(notes: &[FieldNote], ix: &FieldIndex) -> Vec<Finding> {
     let mut out = Vec::new();
     for n in notes {
         let first = n.comment.split_whitespace().next().unwrap_or("");
-        let mut cands = vec![norm(&n.comment), norm(first), norm(first.split('.').next().unwrap_or(""))];
+        // "CurrentInventory.ArrayNum": a member inside CurrentInventory — accept
+        // any offset within that field's bytes.
+        let dotted = first.split('.').count() > 1;
+        let outer = norm(first.split('.').next().unwrap_or(""));
+        let mut cands = vec![norm(&n.comment), norm(first), outer.clone()];
         cands.retain(|c| c.len() >= 4);
         cands.dedup();
-        let mut mismatch: Option<(String, Vec<(String, String, u64)>)> = None;
+        let mut mismatch: Option<(String, Vec<(String, String, u64, u64)>)> = None;
         let mut ok = false;
         for c in &cands {
             let Some(hits) = ix.by_name.get(c) else { continue };
@@ -302,7 +306,8 @@ pub fn check_fields(notes: &[FieldNote], ix: &FieldIndex) -> Vec<Finding> {
             if offs.len() > 8 {
                 continue; // too generic a name to judge
             }
-            if hits.iter().any(|h| h.2 == n.offset) {
+            let inside = |h: &(String, String, u64, u64)| dotted && *c == outer && n.offset > h.2 && n.offset < h.2 + h.3;
+            if hits.iter().any(|h| h.2 == n.offset || inside(h)) {
                 ok = true;
                 break;
             }
@@ -312,7 +317,7 @@ pub fn check_fields(notes: &[FieldNote], ix: &FieldIndex) -> Vec<Finding> {
             continue;
         }
         if let Some((_, hits)) = mismatch {
-            let real: Vec<String> = hits.iter().take(3).map(|(owner, name, off)| format!("{name} is at +{off:X} ({owner})")).collect();
+            let real: Vec<String> = hits.iter().take(3).map(|(owner, name, off, _)| format!("{name} is at +{off:X} ({owner})")).collect();
             out.push(warn(format!("Line {}: `{}` uses +{:X} for \"{}\", but in this game {}.", n.line, n.code, n.offset, n.comment, real.join("; "))));
         }
     }

@@ -368,6 +368,21 @@ fn cli_ue(a: &[String]) {
                 println!("{o:X} {}", ue.full_name(o));
             }
         }
+        "grep" => {
+            // Classes/structs whose name contains the text (case-insensitive).
+            let want = arg.to_ascii_lowercase();
+            for i in 0..ue.num_objects() {
+                let Some(o) = ue.object(i) else { continue };
+                let k = ue.class_name(o);
+                if !(k == "Class" || k == "ScriptStruct" || k.ends_with("GeneratedClass")) {
+                    continue;
+                }
+                let n = ue.obj_name(o).unwrap_or_default();
+                if n.to_ascii_lowercase().contains(&want) && !n.starts_with("Default__") {
+                    println!("{o:X} {k} {n} size={:#x}", ue.struct_size(o));
+                }
+            }
+        }
         "inst" => {
             for o in ue.find_by_class(&arg).into_iter().take(30) {
                 println!("{o:X} {}", ue.full_name(o));
@@ -383,7 +398,8 @@ fn cli_ue(a: &[String]) {
             println!("{c:X} {} size={:#x} super={:?}", ue.full_name(c), ue.struct_size(c),
                 ue.super_struct(c).map(|s| ue.path_name(s)));
             for p in ue.all_props(c) {
-                println!("  +{:<6X} {:<28} {:<20} size={} dim={}", p.offset, p.name, p.kind, p.elem_size, p.array_dim);
+                let inner = if p.kind == "StructProperty" { ue.prop_extra(&p).and_then(|s| ue.obj_name(s)).map(|n| format!(" <{n}>")).unwrap_or_default() } else { String::new() };
+                println!("  +{:<6X} {:<28} {:<20} size={} dim={}{inner}", p.offset, p.name, p.kind, p.elem_size, p.array_dim);
             }
         }
         "obj" => {

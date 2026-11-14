@@ -557,9 +557,9 @@ mod aa_stale {
         // Offsets from the installed build (read via the Unreal reader on 2026-11-15).
         let mut ix = FieldIndex::default();
         for (n, o) in [("CurrentHunger", 0xA58), ("MaxHunger", 0xA60), ("CurrentFatigue", 0xA88), ("MaxFatigue", 0xA90), ("CharacterInventory", 0x9D0), ("CurrentStamina", 0x8F0), ("MaxStamina", 0x8F4)] {
-            ix.insert("Abiotic_PlayerCharacter_C", n, o);
+            ix.insert("Abiotic_PlayerCharacter_C", n, o, 8);
         }
-        ix.insert("Abiotic_InventoryComponent_C", "CurrentInventory", 0xB0);
+        ix.insert("Abiotic_InventoryComponent_C", "CurrentInventory", 0xB0, 16);
         ix
     }
 
@@ -587,6 +587,11 @@ mod aa_stale {
         assert!(text[1].contains("CurrentHunger is at +A58"));
         assert!(text[2].contains("CharacterInventory is at +9D0"));
         assert!(text[3].contains("MaxStamina is at +8F4"));
+        // A member inside a field (TArray count at +8) is fine; outside it isn't.
+        let num = field_notes("  mov r8d,[r13+000000B8]  // CurrentInventory.ArrayNum\n  mov r8d,[r13+000000D0]  // CurrentInventory.ArrayNum\n");
+        let f = check_fields(&num, &af_index());
+        assert_eq!(f.len(), 1);
+        assert!(f[0].text.contains("+D0"));
     }
 
     #[test]
