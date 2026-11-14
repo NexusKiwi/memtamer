@@ -1,0 +1,217 @@
+//! Self-tests: the test process scans and edits its own memory through the
+//! same process_vm_* path used on games.
+
+use crate::ct;
+use crate::mem::Process;
+use crate::scan::{first_scan, next_scan, Cmp, Query, Results};
+use crate::value::ValueType;
+use std::sync::atomic::AtomicU64;
+
+fn me() -> Process {
+    Process::open(std::process::id() as i32).unwrap()
+}
+
+fn hits(r: &Results) -> &[crate::scan::Hit] {
+    match r {
+        Results::Hits(h) => h,
+        _ => panic!("expected hits"),
+    }
+}
+
+#[test]
+fn exact_then_next_scan_finds_value() {
+    let p = me();
+    let prog = AtomicU64::new(0);
+    let mut target = Box::new(0x5EED_1234i32);
+    let addr = &*target as *const i32 as u64;
+
+    let r = first_scan(&p, &Query::new(ValueType::I32, Cmp::Exact, &format!("{}", 0x5EED_1234)).unwrap(), &prog);
+    assert!(hits(&r).iter().any(|h| h.addr == addr), "first scan missed target");
+
+    *target += 7;
+    std::hint::black_box(&target);
+    let r = next_scan(&p, &Query::new(ValueType::I32, Cmp::Increased, "").unwrap(), &r, &prog);
+    let h = hits(&r);
+    assert!(h.iter().any(|h| h.addr == addr), "next scan lost target");
+    assert!(h.len() < 10, "too many survivors: {}", h.len());
+}
+
+#[test]
+fn unknown_initial_value_then_decreased() {
+    let p = me();
+    let prog = AtomicU64::new(0);
+    let mut hp = Box::new(87.25f32);
+    let addr = &*hp as *const f32 as u64;
+
+    let snap = first_scan(&p, &Query::new(ValueType::F32, Cmp::Unknown, "").unwrap(), &prog);
+    assert!(matches!(snap, Results::Snapshot { .. }));
+    *hp -= 10.0;
+    std::hint::black_box(&hp);
+    let r = next_scan(&p, &Query::new(ValueType::F32, Cmp::Decreased, "").unwrap(), &snap, &prog);
+    assert!(hits(&r).iter().any(|h| h.addr == addr));
+    let r = next_scan(&p, &Query::new(ValueType::F32, Cmp::Exact, "77.25").unwrap(), &r, &prog);
+    assert!(hits(&r).iter().any(|h| h.addr == addr));
+}
+
+#[test]
+fn float_rounding_tolerance() {
+    let p = me();
+    let prog = AtomicU64::new(0);
+    let v = Box::new(123.456f32);
+    let addr = &*v as *const f32 as u64;
+    // Typing "123" should match 123.456 (within 0.5), like CE.
+    let r = first_scan(&p, &Query::new(ValueType::F32, Cmp::Exact, "123").unwrap(), &prog);
+    assert!(hits(&r).iter().any(|h| h.addr == addr));
+    std::hint::black_box(&v);
+}
+
+#[test]
+fn pointer_chain_and_write() {
+    // base -> struct A { pad, *B } ; B { pad, pad, health }
+    #[repr(C)]
+    struct B {
+        _a: u64,
+        _b: u64,
+        health: i32,
+    }
+    #[repr(C)]
+    struct A {
+        _pad: [u8; 0x10],
+        b: *mut B,
+    }
+    let mut b = Box::new(B { _a: 0, _b: 0, health: 100 });
+    let a = Box::new(A { _pad: [0; 0x10], b: &mut *b });
+    let a_ptr: Box<*const A> = Box::new(&*a);
+    let base = &*a_ptr as *const *const A as u64;
+
+    let p = me();
+    // [base] -> A, +10 -> &A.b ; [&A.b] -> B, +10 -> &B.health
+    let resolved = ct::resolve(&p, &format!("{base:X}"), &["10".into(), "10".into()]).unwrap();
+    assert_eq!(resolved, &b.health as *const i32 as u64);
+
+    // Same thing via bracket expression.
+    let e = ct::eval(&p, &format!("[[{base:X}]+10]+10")).unwrap();
+    assert_eq!(e, resolved);
+
+    p.write(resolved, &999i32.to_le_bytes()).unwrap();
+    assert_eq!(std::hint::black_box(&b).health, 999);
+}
+
+#[test]
+fn parses_ct_table() {
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<CheatTable CheatEngineTableVersion="45">
+  <CheatEntries>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"Player"</Description>
+      <GroupHeader>1</GroupHeader>
+      <CheatEntries>
+        <CheatEntry>
+          <ID>2</ID>
+          <Description>"Health"</Description>
+          <VariableType>Float</VariableType>
+          <Address>"AbioticFactor-Win64-Shipping.exe"+05A1B2C0</Address>
+          <Offsets>
+            <Offset>1F0</Offset>
+            <Offset>30</Offset>
+          </Offsets>
+        </CheatEntry>
+      </CheatEntries>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>3</ID>
+      <Description>"Infinite stamina"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript>[ENABLE]
+// ...
+[DISABLE]
+</AssemblerScript>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>4</ID>
+      <Description>"Name"</Description>
+      <VariableType>String</VariableType>
+      <Address>12345</Address>
+    </CheatEntry>
+  </CheatEntries>
+</CheatTable>"#;
+    let e = ct::parse(xml).unwrap();
+    assert_eq!(e.len(), 4);
+    assert!(matches!(e[0].kind, ct::Kind::Group));
+    assert_eq!(e[1].desc, "Health");
+    assert_eq!(e[1].depth, 1);
+    assert!(matches!(e[1].kind, ct::Kind::Value(ValueType::F32)));
+    assert_eq!(e[1].offsets, vec!["30", "1F0"]); // reversed into application order
+    assert!(matches!(e[2].kind, ct::Kind::Script));
+    assert!(matches!(e[3].kind, ct::Kind::Unsupported(_)));
+}
+
+#[test]
+fn unquoted_hyphenated_module_tokenizes() {
+    let p = me();
+    let err = ct::eval(&p, "AbioticFactor-Win64-Shipping.exe+10").unwrap_err().to_string();
+    assert!(err.contains("AbioticFactor-Win64-Shipping.exe"), "{err}");
+    assert_eq!(ct::eval(&p, "100-10").unwrap(), 0xF0);
+}
+
+#[test]
+fn guard_recognises_anticheat_names() {
+    use crate::guard::check_pid;
+    let _ = check_pid; // pid checks are exercised via Process::open in other tests
+    for name in [
+        "/games/Foo/EasyAntiCheat/EasyAntiCheat_x64.dll",
+        "BEService_x64.exe",
+        "start_protected_game.exe",
+        "BEClient_x64.dll",
+    ] {
+        assert!(crate::guard::hit_for_test(name).is_some(), "{name} not flagged");
+    }
+    assert!(crate::guard::hit_for_test("AbioticFactor-Win64-Shipping.exe").is_none());
+}
+
+#[test]
+fn ct_save_roundtrip_keeps_pointers_groups_and_scripts() {
+    let src = r#"<?xml version="1.0" encoding="utf-8"?>
+<CheatTable CheatEngineTableVersion="45"><CheatEntries>
+<CheatEntry><ID>1</ID><Description>"Player"</Description><GroupHeader>1</GroupHeader><CheatEntries>
+  <CheatEntry><ID>2</ID><Description>"Gauges &amp; stuff"</Description><VariableType>4 Bytes</VariableType>
+    <Address>"AbioticFactor-Win64-Shipping.exe"+8A9B538</Address>
+    <Offsets><Offset>458</Offset><Offset>B0</Offset><Offset>2D0</Offset></Offsets></CheatEntry>
+  <CheatEntry><ID>3</ID><Description>"God mode"</Description><VariableType>Auto Assembler Script</VariableType>
+    <AssemblerScript>[ENABLE]
+alloc(newmem,$1000)
+[DISABLE]
+</AssemblerScript></CheatEntry>
+</CheatEntries></CheatEntry>
+</CheatEntries></CheatTable>"#;
+    let a = ct::parse(src).unwrap();
+    let save: Vec<ct::SaveEntry> = a
+        .iter()
+        .map(|e| ct::SaveEntry {
+            desc: &e.desc,
+            depth: e.depth,
+            kind: match (&e.kind, &e.raw) {
+                (_, Some(r)) => ct::SaveKind::Raw(r),
+                (ct::Kind::Value(t), _) => ct::SaveKind::Value { ty: *t, address: &e.address, offsets: &e.offsets },
+                _ => ct::SaveKind::Group,
+            },
+        })
+        .collect();
+    let xml = ct::to_xml(&save);
+    let b = ct::parse(&xml).unwrap();
+    assert_eq!(b.len(), 3, "{xml}");
+    assert_eq!(b[1].desc, "Gauges & stuff");
+    assert_eq!(b[1].offsets, vec!["2D0", "B0", "458"]);
+    assert_eq!(b[1].depth, 1);
+    assert!(matches!(b[2].kind, ct::Kind::Script));
+    assert!(b[2].raw.as_ref().unwrap().contains("alloc(newmem,$1000)"));
+}
+
+#[test]
+fn ptr_path_line_roundtrip() {
+    let p = crate::ptrscan::PtrPath::from_line("\"AbioticFactor-Win64-Shipping.exe\"+8A9B538,2D0,B0,458").unwrap();
+    assert_eq!(p.base_off, 0x8A9B538);
+    assert_eq!(p.offsets, vec![0x2D0, 0xB0, 0x458]);
+    assert_eq!(crate::ptrscan::PtrPath::from_line(&p.to_line()), Some(p));
+}

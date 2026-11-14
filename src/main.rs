@@ -1,0 +1,340 @@
+mod app;
+mod ct;
+mod games;
+mod guard;
+#[macro_use]
+mod log;
+mod mem;
+mod ptrscan;
+mod scan;
+mod ue;
+mod ue_view;
+mod value;
+#[cfg(test)]
+mod tests;
+
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    let cli = args.get(1).is_some_and(|a| a.starts_with("--"));
+    if !cli {
+        log::init(); // CLI test modes print to stderr instead of rotating the GUI's log
+    }
+    guard::start();
+    if args.get(1).map(String::as_str) == Some("--check-ptrs") {
+        cli_check_ptrs(&args[2..]);
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--ue-ui-test") {
+        let pid: i32 = args[2].parse().expect("pid");
+        let proc = mem::Process::open(pid).expect("open");
+        ue_view::headless_test(proc, &args[3..]);
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--ue-path") {
+        let pid: i32 = args[2].parse().expect("pid");
+        let proc = mem::Process::open(pid).expect("open");
+        match ue_view::walk_path(proc.clone(), &args[3]) {
+            Ok((addr, offs, loc, kind)) => {
+                let offs_s: Vec<String> = offs.iter().map(|o| format!("{o:X}")).collect();
+                let via_table = ct::resolve(&proc, &addr, &offs_s);
+                let mut b = [0u8; 8];
+                let _ = proc.read(loc, &mut b);
+                println!("{kind} @ {loc:X}  raw={:X}", u64::from_le_bytes(b));
+                println!("table entry: {addr} offsets {}", offs_s.join(","));
+                println!("table resolver gives {:X?}  -> {}", via_table, if via_table.as_ref().ok() == Some(&loc) { "MATCH" } else { "MISMATCH" });
+            }
+            Err(e) => println!("error: {e}"),
+        }
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--ue") {
+        cli_ue(&args[2..]);
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--refs") {
+        cli_refs(&args[2..]);
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--ptrscan") {
+        cli_ptrscan(&args[2..]);
+        return Ok(());
+    }
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1100.0, 760.0])
+            .with_app_id("memtamer")
+            .with_title("memtamer"),
+        ..Default::default()
+    };
+    eframe::run_native("memtamer", options, Box::new(|_cc| Ok(Box::new(app::App::new()))))
+}
+
+/// Developer/agent test: memtamer --ptrscan <pid> <hex addr> [levels] [max offset hex]
+fn cli_ptrscan(a: &[String]) {
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+    let pid: i32 = a[0].parse().expect("pid");
+    let target = u64::from_str_radix(a[1].trim_start_matches("0x"), 16).expect("addr");
+    let levels = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
+    let max_offset = a.get(3).and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0x2000);
+    let proc = match mem::Process::open(pid) {
+        Ok(p) => p,
+        Err(e) => return eprintln!("{e}"),
+    };
+    let main = mem::main_exe_name(pid).unwrap_or_default();
+    let pr = AtomicU64::new(0);
+    let t = Instant::now();
+    let map = ptrscan::build_map(&proc, &main, &pr).expect("map");
+    println!("map: {} pointers ({} MiB) in {:.1}s", map.len(), map.len() * 16 >> 20, t.elapsed().as_secs_f32());
+    let t = Instant::now();
+    let opts = ptrscan::FindOpts { max_level: levels, max_offset, main_only: true, max_results: 100_000 };
+    let paths = ptrscan::find_paths(&map, target, &opts, &pr);
+    println!("paths: {} in {:.1}s", paths.len(), t.elapsed().as_secs_f32());
+    let paths = ptrscan::rescan(&proc, &paths, None, Some(target));
+    println!("still valid right now: {}", paths.len());
+    let bases = ptrscan::module_bases(&proc);
+    for p in paths.iter().take(15) {
+        let ok = p.resolve(&proc, &bases) == Some(target);
+        println!("  {}  {}", if ok { "ok " } else { "BAD" }, p.display());
+    }
+}
+
+/// Developer/agent test: memtamer --check-ptrs <pid> <file of path lines> — prints each path's current 4-byte value.
+fn cli_check_ptrs(a: &[String]) {
+    let pid: i32 = a[0].parse().expect("pid");
+    let proc = match mem::Process::open(pid) {
+        Ok(p) => p,
+        Err(e) => return eprintln!("{e}"),
+    };
+    let bases = ptrscan::module_bases(&proc);
+    for l in std::fs::read_to_string(&a[1]).expect("file").lines() {
+        let Some(p) = ptrscan::PtrPath::from_line(l) else { continue };
+        let v = p.resolve(&proc, &bases).and_then(|addr| {
+            let mut b = [0u8; 4];
+            proc.read(addr, &mut b).ok()?;
+            Some(format!("{addr:X} = {}", i32::from_le_bytes(b)))
+        });
+        if v.is_none() {
+            // Show where the chain breaks.
+            let mut steps = Vec::new();
+            let mut addr = bases.get(&p.module.to_ascii_lowercase()).copied().unwrap_or(0).wrapping_add(p.base_off);
+            for o in &p.offsets {
+                match proc.read_ptr(addr) {
+                    Ok(v) => {
+                        steps.push(format!("[{addr:X}]={v:X}"));
+                        addr = v.wrapping_add(*o);
+                    }
+                    Err(_) => {
+                        steps.push(format!("[{addr:X}]=unreadable"));
+                        break;
+                    }
+                }
+            }
+            println!("broken: {}  ({})", p.display(), steps.join(" "));
+            continue;
+        }
+        println!("{:<28} {}", v.unwrap(), p.display());
+    }
+}
+
+/// Developer/agent test: memtamer --refs <pid> <hex addr> <max off hex> [depth]
+/// Prints the tree of pointers leading to an address, with a peek at the
+/// memory after each pointer (to spot Unreal TArray {ptr, num, max} layouts).
+fn cli_refs(a: &[String]) {
+    use std::sync::atomic::AtomicU64;
+    let pid: i32 = a[0].parse().expect("pid");
+    let target = u64::from_str_radix(a[1].trim_start_matches("0x"), 16).expect("addr");
+    let max_off = u64::from_str_radix(&a[2], 16).expect("off");
+    let depth: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(2);
+    let proc = mem::Process::open(pid).expect("open");
+    let main = mem::main_exe_name(pid).unwrap_or_default();
+    let map = ptrscan::build_map(&proc, &main, &AtomicU64::new(0)).expect("map");
+    fn walk(proc: &mem::Process, map: &ptrscan::PtrMap, t: u64, max_off: u64, d: usize, depth: usize) {
+        let refs = map.refs(t, max_off);
+        let pad = "    ".repeat(d);
+        for (v, loc) in refs.iter().take(if d == 0 { 40 } else { 12 }) {
+            let mut b = [0u8; 16];
+            let peek = proc.read(loc + 8, &mut b).map(|_| {
+                let n = i32::from_le_bytes(b[0..4].try_into().unwrap());
+                let m = i32::from_le_bytes(b[4..8].try_into().unwrap());
+                if n > 0 && m >= n && m < 100000 { format!("  TArray? num={n} max={m}") } else { String::new() }
+            }).unwrap_or_default();
+            let st = map.static_name(*loc).map(|s| format!("  STATIC {s}")).unwrap_or_default();
+            println!("{pad}[{loc:X}] -> {v:X}  (+{:X}){peek}{st}", t - v);
+            if d + 1 < depth && st.is_empty() {
+                walk(proc, map, *loc, max_off, d + 1, depth);
+            }
+        }
+        if refs.len() > 12 && d > 0 { println!("{pad}... {} more", refs.len() - 12); }
+    }
+    println!("target {target:X}");
+    walk(&proc, &map, target, max_off, 0, depth);
+}
+
+/// Developer/agent explorer: memtamer --ue <pid> info|find <name>|class <name>|obj <hex>
+fn cli_ue(a: &[String]) {
+    let pid: i32 = a[0].parse().expect("pid");
+    let proc = mem::Process::open(pid).expect("open");
+    let t = std::time::Instant::now();
+    let ue = match ue::Ue::attach(proc) {
+        Ok(u) => u,
+        Err(e) => return eprintln!("UE attach failed: {e}"),
+    };
+    eprintln!(
+        "UE: names@{:X} objects@{:X} item={:#x} n={} ({:.1}s)",
+        ue.name_blocks, ue.obj_array, ue.item_size, ue.num_objects(), t.elapsed().as_secs_f32()
+    );
+    let cmd = a.get(1).map(String::as_str).unwrap_or("info");
+    let arg = a.get(2).cloned().unwrap_or_default();
+    match cmd {
+        "info" => {
+            for i in 0..12 {
+                if let Some(o) = ue.object(i) {
+                    println!("{i:5} {o:X} {}", ue.full_name(o));
+                }
+            }
+        }
+        "find" => {
+            for o in ue.find_by_name(&arg).into_iter().take(30) {
+                println!("{o:X} {}", ue.full_name(o));
+            }
+        }
+        "inst" => {
+            for o in ue.find_by_class(&arg).into_iter().take(30) {
+                println!("{o:X} {}", ue.full_name(o));
+            }
+        }
+        "class" => {
+            let Some(c) = ue.find_by_name(&arg).into_iter().find(|&o| {
+                let k = ue.class_name(o);
+                k == "Class" || k == "BlueprintGeneratedClass" || k == "ScriptStruct" || k.ends_with("GeneratedClass")
+            }) else {
+                return println!("class {arg} not found");
+            };
+            println!("{c:X} {} size={:#x} super={:?}", ue.full_name(c), ue.struct_size(c),
+                ue.super_struct(c).map(|s| ue.path_name(s)));
+            for p in ue.all_props(c) {
+                println!("  +{:<6X} {:<28} {:<20} size={} dim={}", p.offset, p.name, p.kind, p.elem_size, p.array_dim);
+            }
+        }
+        "obj" => {
+            let o = u64::from_str_radix(arg.trim_start_matches("0x"), 16).expect("hex");
+            println!("{o:X} {}", ue.full_name(o));
+            let Some(c) = ue.obj_class(o) else { return };
+            for p in ue.all_props(c) {
+                let mut b = [0u8; 8];
+                let _ = ue.proc.read(o + p.offset, &mut b);
+                let raw = u64::from_le_bytes(b);
+                let shown = match p.kind.as_str() {
+                    "ObjectProperty" | "WeakObjectProperty" | "ClassProperty" => {
+                        if raw != 0 { format!("{raw:X} {}", ue.full_name(raw)) } else { "null".into() }
+                    }
+                    "IntProperty" => format!("{}", raw as u32 as i32),
+                    "FloatProperty" => format!("{}", f32::from_bits(raw as u32)),
+                    "BoolProperty" | "ByteProperty" => format!("{}", raw as u8),
+                    "ArrayProperty" => {
+                        let mut n = [0u8; 4];
+                        let _ = ue.proc.read(o + p.offset + 8, &mut n);
+                        format!("data={raw:X} num={}", i32::from_le_bytes(n))
+                    }
+                    _ => format!("{raw:X}"),
+                };
+                println!("  +{:<6X} {:<32} {:<18} {}", p.offset, p.name, p.kind, shown);
+            }
+        }
+        "gworld" => match ue.find_gworld() {
+            Some((addr, w)) => println!("GWorld = {addr:X} = \"{}\"+{:X} -> {w:X} {}", ue.main_module, addr - ue.main_base, ue.full_name(w)),
+            None => println!("GWorld not found"),
+        },
+        "statics" => {
+            let o = u64::from_str_radix(arg.trim_start_matches("0x"), 16).expect("hex");
+            let slots = ue.static_refs(o);
+            // Sample each slot 200 times over ~2 s to see which stay set.
+            let mut hits = vec![0u32; slots.len()];
+            for _ in 0..200 {
+                for (k, s) in slots.iter().enumerate() {
+                    if ue.proc.read_ptr(*s).ok() == Some(o) { hits[k] += 1; }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            for (k, s) in slots.iter().enumerate() {
+                println!("\"{}\"+{:X}  set {}/200", ue.main_module, s - ue.main_base, hits[k]);
+            }
+        }
+        "arr" => {
+            // arr <obj> <array prop name> [index]
+            let o = u64::from_str_radix(arg.trim_start_matches("0x"), 16).expect("hex");
+            let pname = a.get(3).cloned().unwrap_or_default();
+            let idx: u64 = a.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let Some(c) = ue.obj_class(o) else { return };
+            let Some(p) = ue.all_props(c).into_iter().find(|p| p.name == pname) else { return println!("no prop") };
+            println!("array prop @ {:X}", p.addr);
+            let inner = [0x70u64, 0x78].iter().filter_map(|&off| ue.proc.read_ptr(p.addr + off).ok().filter(|&x| x > 0x10000)).next().expect("inner");
+            let ikind = ue.proc.read_ptr(inner + ue.layout.field_class).ok().and_then(|fc| ue.fname(fc)).unwrap_or_default();
+            let st = ue.proc.read_ptr(inner + ue.layout.prop_extra).unwrap_or(0);
+            let ssize = ue.struct_size(st);
+            let data = ue.proc.read_ptr(o + p.offset).unwrap_or(0);
+            println!("{pname}: inner={ikind} struct={} size={ssize:#x} data={data:X}", ue.path_name(st));
+            let elem = data + idx * ssize as u64;
+            println!("element[{idx}] @ {elem:X}");
+            fn dump(ue: &ue::Ue, st: u64, base: u64, rel: u64, depth: usize) {
+                for f in ue.all_props(st) {
+                    let mut b = [0u8; 8];
+                    let _ = ue.proc.read(base + f.offset, &mut b);
+                    let raw = u64::from_le_bytes(b);
+                    let shown = match f.kind.as_str() {
+                        "IntProperty" => format!("{}", raw as u32 as i32),
+                        "FloatProperty" => format!("{}", f32::from_bits(raw as u32)),
+                        "DoubleProperty" => format!("{}", f64::from_bits(raw)),
+                        "BoolProperty" | "ByteProperty" => format!("{}", raw as u8),
+                        "NameProperty" => ue.fname(base + f.offset).unwrap_or_default(),
+                        "ObjectProperty" if raw != 0 => ue.full_name(raw),
+                        _ => format!("{raw:X}"),
+                    };
+                    let pad = "  ".repeat(depth + 1);
+                    println!("{pad}+{:<5X} {:<34} {:<16} {}", rel + f.offset, f.name, f.kind, shown);
+                    if f.kind == "StructProperty" && depth < 2 {
+                        if let Some(inner) = ue.prop_extra(&f) {
+                            dump(ue, inner, base + f.offset, rel + f.offset, depth + 1);
+                        }
+                    }
+                }
+            }
+            dump(&ue, st, elem, 0, 0);
+            for f in Vec::<ue::Prop>::new() {
+                let mut b = [0u8; 8];
+                let _ = ue.proc.read(elem + f.offset, &mut b);
+                let raw = u64::from_le_bytes(b);
+                let shown = match f.kind.as_str() {
+                    "IntProperty" => format!("{}", raw as u32 as i32),
+                    "FloatProperty" => format!("{}", f32::from_bits(raw as u32)),
+                    "DoubleProperty" => format!("{}", f64::from_bits(raw)),
+                    "BoolProperty" | "ByteProperty" => format!("{}", raw as u8),
+                    "NameProperty" => ue.fname(elem + f.offset).unwrap_or_default(),
+                    "ObjectProperty" if raw != 0 => ue.full_name(raw),
+                    _ => format!("{raw:X}"),
+                };
+                println!("  +{:<5X} {:<34} {:<16} {}", f.offset, f.name, f.kind, shown);
+            }
+        }
+        "raw" => {
+            let o = u64::from_str_radix(arg.trim_start_matches("0x"), 16).expect("hex");
+            let len: u64 = a.get(3).and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0x100);
+            for off in (0..len).step_by(8) {
+                let mut b = [0u8; 8];
+                if ue.proc.read(o + off, &mut b).is_err() {
+                    println!("+{off:<4X} ??");
+                    continue;
+                }
+                let v = u64::from_le_bytes(b);
+                let as_name = ue.name(v as u32).filter(|n| n.chars().all(|c| c.is_ascii_graphic())).unwrap_or_default();
+                let as_obj = if v > 0x10000 && v < 0x7FFF_FFFF_FFFF {
+                    ue.obj_name(v).filter(|n| n.chars().all(|c| c.is_ascii_graphic()) && !n.is_empty()).map(|n| format!("-> obj '{n}' class '{}'", ue.class_name(v))).unwrap_or_default()
+                } else { String::new() };
+                let as_fname = ue.proc.read_ptr(v).ok().and_then(|pp| ue.fname(pp)).filter(|n| n.ends_with("Property")).map(|n| format!("-> ptr to FFieldClass? '{n}'")).unwrap_or_default();
+                println!("+{off:<4X} {v:016X}  i32=({},{})  name?='{as_name}' {as_obj} {as_fname}", v as u32 as i32, (v >> 32) as u32 as i32);
+            }
+        }
+        _ => println!("unknown command"),
+    }
+}

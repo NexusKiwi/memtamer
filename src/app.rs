@@ -1,0 +1,1147 @@
+use crate::ct::{self, Kind};
+use crate::games::{self, GameProc, SteamGame};
+use crate::mem::Process;
+use crate::ptrscan::{self, FindOpts, PtrPath};
+use std::path::PathBuf;
+use crate::scan::{self, Cmp, Query, Results};
+use crate::value::ValueType;
+use eframe::egui::{self, Color32, RichText};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------- freezing
+
+#[derive(Clone)]
+struct FreezeTarget {
+    address: String,
+    offsets: Vec<String>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct FreezeState {
+    proc: Option<Process>,
+    targets: HashMap<u64, FreezeTarget>,
+}
+
+/// Rewrites frozen values every 50 ms on its own thread, so freezing keeps
+/// working while the window is minimised. Pointer chains are re-resolved
+/// each tick so frozen values follow the player across respawns/level loads.
+fn spawn_freezer(state: Arc<Mutex<FreezeState>>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let (proc, targets) = {
+            let s = state.lock().unwrap();
+            match &s.proc {
+                Some(p) if !s.targets.is_empty() => (p.clone(), s.targets.values().cloned().collect::<Vec<_>>()),
+                _ => continue,
+            }
+        };
+        for t in targets {
+            if let Ok(a) = ct::resolve(&proc, &t.address, &t.offsets) {
+                let _ = proc.write(a, &t.bytes);
+            }
+        }
+    });
+}
+
+/// Read a value back after writing it, to show in the log whether the write
+/// landed and whether (and how fast) the game overwrote it.
+fn verify_write(proc: Process, addr: u64, ty: ValueType, desc: String) {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut last_ms = 0;
+        for ms in [0u64, 16, 50, 100, 250, 500, 1000, 2000] {
+            std::thread::sleep(Duration::from_millis(ms - last_ms));
+            last_ms = ms;
+            let mut b = [0u8; 8];
+            let v = proc.read(addr, &mut b[..ty.size()]).map(|_| ty.format(&b)).unwrap_or_else(|_| "??".into());
+            out.push(format!("{ms}ms={v}"));
+        }
+        crate::log!("  read-back '{desc}' @ {addr:X}: {}", out.join(", "));
+    });
+}
+
+// ---------------------------------------------------------------- address list
+
+enum EntryKind {
+    Value { ty: ValueType, address: String, offsets: Vec<String> },
+    Group,
+    Note(String),
+}
+
+struct Entry {
+    id: u64,
+    desc: String,
+    depth: usize,
+    kind: EntryKind,
+    frozen: bool,
+    edit: Option<String>,
+    renaming: Option<String>,
+    /// Verbatim XML for table entries we can't run, kept for saving.
+    raw: Option<String>,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Scanner,
+    Table,
+    Pointers,
+    Unreal,
+}
+
+type PtrJobResult = Result<(Vec<PtrPath>, usize, usize), String>;
+
+struct PtrJob {
+    handle: JoinHandle<PtrJobResult>,
+    progress: Arc<AtomicU64>,
+    stage: Arc<AtomicU64>,
+    started: Instant,
+}
+
+struct ScanJob {
+    handle: JoinHandle<Results>,
+    progress: Arc<AtomicU64>,
+}
+
+pub struct App {
+    // processes
+    running: Vec<GameProc>,
+    installed: Vec<SteamGame>,
+    last_refresh: Instant,
+    launch_pick: Option<u32>,
+    waiting_for: Option<(u32, Instant)>,
+    proc: Option<Process>,
+    proc_label: String,
+    last_ac_check: Instant,
+    status: String,
+    logged_status: String,
+    was_locked: bool,
+
+    tab: Tab,
+
+    // scanner
+    scan_ty: ValueType,
+    scan_cmp: Cmp,
+    scan_text: String,
+    results: Option<Results>,
+    scan_job: Option<ScanJob>,
+    scan_started: Instant,
+
+    // address list
+    entries: Vec<Entry>,
+    next_id: u64,
+    manual_addr: String,
+    manual_ty: ValueType,
+    freeze: Arc<Mutex<FreezeState>>,
+    table_path: Option<PathBuf>,
+    game_title: String,
+
+    // pointer scanner (kept across detach so paths can be rescanned after a game restart)
+    ptr_target: String,
+    ptr_ty: ValueType,
+    ptr_desc: String,
+    ptr_levels: usize,
+    ptr_maxoff: String,
+    ptr_main_only: bool,
+    ptr_paths: Vec<PtrPath>,
+    ptr_job: Option<PtrJob>,
+    ptr_value: String,
+    ptr_undo: Option<Vec<PtrPath>>,
+    ue_view: crate::ue_view::UeView,
+}
+
+impl App {
+    pub fn new() -> Self {
+        let freeze = Arc::new(Mutex::new(FreezeState::default()));
+        spawn_freezer(freeze.clone());
+        let mut app = App {
+            running: games::running_games(),
+            installed: games::installed_games(),
+            last_refresh: Instant::now(),
+            launch_pick: None,
+            waiting_for: None,
+            proc: None,
+            proc_label: String::new(),
+            last_ac_check: Instant::now(),
+            status: format!("Pick a running game or launch one. Log: {}", crate::log::path().display()),
+            logged_status: String::new(),
+            was_locked: false,
+            tab: Tab::Scanner,
+            scan_ty: ValueType::I32,
+            scan_cmp: Cmp::Exact,
+            scan_text: String::new(),
+            results: None,
+            scan_job: None,
+            scan_started: Instant::now(),
+            entries: Vec::new(),
+            next_id: 1,
+            manual_addr: String::new(),
+            manual_ty: ValueType::I32,
+            freeze,
+            table_path: None,
+            game_title: "table".into(),
+            ptr_target: String::new(),
+            ptr_ty: ValueType::I32,
+            ptr_desc: "No description".into(),
+            ptr_levels: 5,
+            ptr_maxoff: "2000".into(),
+            ptr_main_only: true,
+            ptr_paths: Vec::new(),
+            ptr_job: None,
+            ptr_value: String::new(),
+            ptr_undo: None,
+            ue_view: Default::default(),
+        };
+        if autosave_path().exists() {
+            app.load_ptr_file(&autosave_path());
+            if !app.ptr_paths.is_empty() {
+                app.status = format!(
+                    "Restored {} pointer paths for '{}' from last session (🧭 Pointers tab).",
+                    app.ptr_paths.len(),
+                    app.ptr_desc
+                );
+            }
+        }
+        app
+    }
+
+    fn game_name(&self, app_id: Option<u32>) -> Option<&str> {
+        let id = app_id?;
+        self.installed.iter().find(|g| g.app_id == id).map(|g| g.name.as_str())
+    }
+
+    fn attach(&mut self, g: &GameProc) {
+        self.detach();
+        match Process::open(g.pid) {
+            Ok(p) => {
+                let name = self.game_name(g.app_id).map(|n| format!("{n} — ")).unwrap_or_default();
+                self.proc_label = format!("{name}{} (pid {}, {:?})", g.exe, g.pid, p.ptr);
+                self.game_title = self
+                    .game_name(g.app_id)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| g.exe.trim_end_matches(".exe").to_string());
+                self.status = format!("Attached to {}.", g.exe);
+                crate::log!("attach pid={} exe={} app_id={:?} ptr={:?} modules={}", g.pid, g.exe, g.app_id, p.ptr, p.modules().len());
+                self.freeze.lock().unwrap().proc = Some(p.clone());
+                self.proc = Some(p);
+                self.last_ac_check = Instant::now();
+            }
+            Err(e) => self.status = format!("Attach failed: {e}"),
+        }
+    }
+
+    fn detach(&mut self) {
+        self.proc = None;
+        self.proc_label.clear();
+        self.results = None;
+        let mut f = self.freeze.lock().unwrap();
+        f.proc = None;
+        f.targets.clear();
+        for e in &mut self.entries {
+            e.frozen = false;
+        }
+    }
+
+    fn add_entry(&mut self, desc: String, depth: usize, kind: EntryKind) {
+        self.entries.push(Entry { id: self.next_id, desc, depth, kind, frozen: false, edit: None, renaming: None, raw: None });
+        self.next_id += 1;
+    }
+
+    fn load_table(&mut self, path: &std::path::Path) {
+        match ct::load(path) {
+            Ok(list) => {
+                let (mut ok, mut skipped) = (0, 0);
+                for e in list {
+                    let raw = e.raw.clone();
+                    let kind = match e.kind {
+                        Kind::Value(ty) => {
+                            ok += 1;
+                            EntryKind::Value { ty, address: e.address, offsets: e.offsets }
+                        }
+                        Kind::Group => EntryKind::Group,
+                        Kind::Script => {
+                            skipped += 1;
+                            EntryKind::Note("Auto Assembler script — not supported yet".into())
+                        }
+                        Kind::Unsupported(t) => {
+                            skipped += 1;
+                            EntryKind::Note(format!("type '{t}' not supported yet"))
+                        }
+                    };
+                    self.add_entry(e.desc, e.depth, kind);
+                    self.entries.last_mut().unwrap().raw = raw;
+                }
+                self.table_path = Some(path.to_path_buf());
+                self.status = format!(
+                    "Loaded {}: {ok} usable entries, {skipped} unsupported (scripts/other types).",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
+                self.tab = Tab::Table;
+            }
+            Err(e) => self.status = format!("Could not load table: {e}"),
+        }
+    }
+
+    fn tick(&mut self, ctx: &egui::Context) {
+        if self.last_refresh.elapsed() > Duration::from_secs(2) {
+            self.running = games::running_games();
+            self.last_refresh = Instant::now();
+
+            if let Some(p) = &self.proc {
+                if !p.alive() {
+                    self.detach();
+                    self.status = "Game exited.".into();
+                }
+            }
+            if let Some((id, since)) = self.waiting_for {
+                if let Some(g) = self.running.iter().find(|g| g.app_id == Some(id)).cloned() {
+                    // Give the game a moment to load its main module before attaching.
+                    if since.elapsed() > Duration::from_secs(3) {
+                        self.waiting_for = None;
+                        self.attach(&g);
+                    }
+                } else if since.elapsed() > Duration::from_secs(180) {
+                    self.waiting_for = None;
+                    self.status = "Gave up waiting for the game to start.".into();
+                }
+            }
+        }
+        // The guard watchdog blocks all memory access the instant anti-cheat
+        // appears; here we also drop the attachment and every freeze.
+        if crate::guard::locked() && self.proc.is_some() {
+            self.detach();
+            self.status = format!("Detached: {}", crate::guard::reason());
+        }
+        if self.last_ac_check.elapsed() > Duration::from_secs(2) {
+            self.last_ac_check = Instant::now();
+            if let Some(p) = &self.proc {
+                if let Err(r) = crate::guard::check_pid(p.pid) {
+                    self.detach();
+                    self.status = format!("Detached: {r}");
+                }
+            }
+        }
+        if let Some(job) = &self.scan_job {
+            if job.handle.is_finished() {
+                let job = self.scan_job.take().unwrap();
+                let r = job.handle.join().unwrap_or(Results::Hits(Vec::new()));
+                self.status = format!(
+                    "Scan done in {:.1}s: {}.",
+                    self.scan_started.elapsed().as_secs_f32(),
+                    r.count_label(self.scan_ty)
+                );
+                if let Results::Hits(h) = &r {
+                    if h.len() <= 20 {
+                        let list: Vec<String> =
+                            h.iter().map(|h| format!("{:X}={}", h.addr, self.scan_ty.format(&h.prev))).collect();
+                        crate::log!("  hits: {}", list.join(", "));
+                    }
+                }
+                self.results = Some(r);
+                if self.scan_cmp == Cmp::Unknown {
+                    self.scan_cmp = Cmp::Changed;
+                }
+            }
+        }
+        if let Some(job) = &self.ptr_job {
+            if job.handle.is_finished() {
+                let job = self.ptr_job.take().unwrap();
+                let secs = job.started.elapsed().as_secs_f32();
+                match job.handle.join() {
+                    Ok(Ok((paths, map_len, found))) => {
+                        self.status = format!(
+                            "Pointer scan done in {secs:.1}s: {} valid paths ({found} found, {map_len} pointers mapped).",
+                            paths.len()
+                        );
+                        crate::log!("ptrscan target={} -> {} valid / {found} found; top: {}", self.ptr_target, paths.len(),
+                            paths.iter().take(5).map(|p| p.to_line()).collect::<Vec<_>>().join(" | "));
+                        self.ptr_paths = paths;
+                        self.autosave_ptrs();
+                    }
+                    Ok(Err(e)) => self.status = format!("Pointer scan failed: {e}"),
+                    Err(_) => self.status = "Pointer scan crashed.".into(),
+                }
+            }
+        }
+        // Dropped .CT files.
+        let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>());
+        for p in dropped {
+            self.load_table(&p);
+        }
+        if self.status != self.logged_status {
+            crate::log!("status: {}", self.status);
+            self.logged_status = self.status.clone();
+        }
+        let locked = crate::guard::locked();
+        if locked != self.was_locked {
+            crate::log!("guard: {}", if locked { format!("LOCKDOWN — {}", crate::guard::reason()) } else { "clear".into() });
+            self.was_locked = locked;
+        }
+        ctx.request_repaint_after(Duration::from_millis(150));
+    }
+
+    // ------------------------------------------------------------ UI pieces
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Game:");
+            let label = if self.proc_label.is_empty() { "— not attached —".to_string() } else { self.proc_label.clone() };
+            let mut pick: Option<GameProc> = None;
+            egui::ComboBox::new("proc", "").selected_text(label).width(420.0).show_ui(ui, |ui| {
+                if self.running.is_empty() {
+                    ui.weak("No Proton games running");
+                }
+                for g in &self.running {
+                    let name = self.game_name(g.app_id).map(|n| format!("{n} — ")).unwrap_or_default();
+                    if ui.selectable_label(false, format!("{name}{} (pid {})", g.exe, g.pid)).clicked() {
+                        pick = Some(g.clone());
+                    }
+                }
+            });
+            if let Some(g) = pick {
+                self.attach(&g);
+            }
+            if self.proc.is_some() {
+                ui.colored_label(Color32::from_rgb(80, 200, 120), "● Attached");
+            } else {
+                ui.colored_label(Color32::GRAY, "○ Not attached");
+            }
+            if self.proc.is_some() && ui.button("Detach").clicked() {
+                self.detach();
+                self.status = "Detached.".into();
+            }
+
+            ui.separator();
+            ui.label("Launch:");
+            let sel = self
+                .launch_pick
+                .and_then(|id| self.installed.iter().find(|g| g.app_id == id))
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| "choose a Steam game…".into());
+            egui::ComboBox::new("launch", "").selected_text(sel).width(260.0).show_ui(ui, |ui| {
+                for g in &self.installed {
+                    ui.selectable_value(&mut self.launch_pick, Some(g.app_id), &g.name);
+                }
+            });
+            if let Some(id) = self.launch_pick {
+                if ui.button("▶ Launch & attach").clicked() {
+                    if let Some(g) = self.running.iter().find(|g| g.app_id == Some(id)).cloned() {
+                        self.attach(&g);
+                    } else if let Err(e) = games::launch(id) {
+                        self.status = format!("Could not run steam: {e}");
+                    } else {
+                        self.waiting_for = Some((id, Instant::now()));
+                        self.status = "Launching… will attach when the game starts.".into();
+                    }
+                }
+            }
+        });
+    }
+
+    fn scanner(&mut self, ui: &mut egui::Ui) {
+        let Some(proc) = self.proc.clone() else {
+            ui.label("Attach to a game first.");
+            return;
+        };
+        let scanning = self.scan_job.is_some();
+        let first = self.results.is_none();
+
+        ui.horizontal(|ui| {
+            ui.label("Type:");
+            ui.add_enabled_ui(first && !scanning, |ui| {
+                egui::ComboBox::new("ty", "").selected_text(self.scan_ty.label()).show_ui(ui, |ui| {
+                    for t in ValueType::ALL {
+                        ui.selectable_value(&mut self.scan_ty, t, t.label());
+                    }
+                });
+            });
+            ui.label("Scan:");
+            let opts: &[Cmp] = if first { &Cmp::FIRST } else { &Cmp::NEXT };
+            if !opts.contains(&self.scan_cmp) {
+                self.scan_cmp = Cmp::Exact;
+            }
+            egui::ComboBox::new("cmp", "").selected_text(self.scan_cmp.label()).show_ui(ui, |ui| {
+                for &c in opts {
+                    ui.selectable_value(&mut self.scan_cmp, c, c.label());
+                }
+            });
+            // Enter only scans when it was pressed in the scan value box.
+            let mut enter = false;
+            if self.scan_cmp.needs_value() {
+                let r = ui.add(egui::TextEdit::singleline(&mut self.scan_text).desired_width(120.0).hint_text("value"));
+                enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if enter {
+                    r.request_focus(); // keep typing the next value straight away
+                }
+            }
+
+            let label = if first { "First scan" } else { "Next scan" };
+            if ui.add_enabled(!scanning, egui::Button::new(label)).clicked() || (enter && !scanning) {
+                match Query::new(self.scan_ty, self.scan_cmp, &self.scan_text) {
+                    None => self.status = "Enter a number to scan for.".into(),
+                    Some(q) => {
+                        let progress = Arc::new(AtomicU64::new(0));
+                        let pr = progress.clone();
+                        let prev = self.results.take();
+                        crate::log!(
+                            "{} scan: type={} cmp={} value='{}'",
+                            if prev.is_none() { "First" } else { "Next" },
+                            self.scan_ty.label(), self.scan_cmp.label(), self.scan_text
+                        );
+                        let p = proc.clone();
+                        let handle = std::thread::spawn(move || match prev {
+                            None => scan::first_scan(&p, &q, &pr),
+                            Some(prev) => scan::next_scan(&p, &q, &prev, &pr),
+                        });
+                        self.scan_started = Instant::now();
+                        self.scan_job = Some(ScanJob { handle, progress });
+                    }
+                }
+            }
+            if ui.add_enabled(!first && !scanning, egui::Button::new("New scan")).clicked() {
+                self.results = None;
+                self.scan_cmp = Cmp::Exact;
+            }
+        });
+
+        if let Some(job) = &self.scan_job {
+            let f = job.progress.load(Ordering::Relaxed) as f32 / 1000.0;
+            ui.add(egui::ProgressBar::new(f).show_percentage());
+            return;
+        }
+
+        let Some(Results::Hits(hits)) = &self.results else {
+            if let Some(r) = &self.results {
+                ui.label(r.count_label(self.scan_ty));
+                ui.weak("Now change the value in-game, then pick Increased/Decreased/Changed and Next scan.");
+            } else {
+                ui.weak("Tip: unknown value (e.g. a health bar)? Use 'Unknown initial value', then narrow down with Increased/Decreased.");
+            }
+            return;
+        };
+        ui.label(format!("{} results{}", hits.len(), if hits.len() > 2000 { " — narrow it down to add them" } else { "" }));
+        let ty = self.scan_ty;
+        let mut add: Vec<u64> = Vec::new();
+        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+        egui::ScrollArea::vertical().id_salt("hits").max_height(ui.available_height() * 0.5).show_rows(
+            ui,
+            row_h,
+            hits.len(),
+            |ui, range| {
+                egui::Grid::new("hitgrid").striped(true).num_columns(4).show(ui, |ui| {
+                    for h in &hits[range] {
+                        let mut b = [0u8; 8];
+                        let cur = proc
+                            .read(h.addr, &mut b[..ty.size()])
+                            .map(|_| ty.format(&b))
+                            .unwrap_or_else(|_| "??".into());
+                        ui.monospace(format!("{:012X}", h.addr));
+                        ui.label(&cur);
+                        ui.weak(format!("prev {}", ty.format(&h.prev)));
+                        if ui.small_button("+ add").clicked() {
+                            add.push(h.addr);
+                        }
+                        ui.end_row();
+                    }
+                });
+            },
+        );
+        let n = hits.len();
+        if n <= 2000 && n > 1 && ui.button(format!("Add all {n} to list")).clicked() {
+            add.extend(hits.iter().map(|h| h.addr));
+        }
+        for a in add {
+            self.add_entry(
+                "No description".into(),
+                0,
+                EntryKind::Value { ty, address: format!("{a:X}"), offsets: vec![] },
+            );
+        }
+    }
+
+    fn table_tools(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("📂 Open cheat table (.CT)…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter("Cheat Engine table", &["CT", "ct"]).pick_file() {
+                    self.load_table(&p);
+                }
+            }
+            ui.weak("or drag one onto the window");
+            ui.separator();
+            if ui.button("💾 Save").on_hover_text("Save the address list as a Cheat Engine table").clicked() {
+                self.save_table(false);
+            }
+            if ui.button("Save as…").clicked() {
+                self.save_table(true);
+            }
+            ui.separator();
+            if ui.button("Clear list").clicked() {
+                self.entries.clear();
+                self.freeze.lock().unwrap().targets.clear();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Add address:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.manual_addr)
+                    .desired_width(260.0)
+                    .hint_text("\"Game.exe\"+1A2B or [[Game.exe+10]+8]+20"),
+            );
+            egui::ComboBox::new("mty", "").selected_text(self.manual_ty.label()).show_ui(ui, |ui| {
+                for t in ValueType::ALL {
+                    ui.selectable_value(&mut self.manual_ty, t, t.label());
+                }
+            });
+            if ui.button("Add").clicked() && !self.manual_addr.trim().is_empty() {
+                let a = self.manual_addr.trim().to_string();
+                self.add_entry(a.clone(), 0, EntryKind::Value { ty: self.manual_ty, address: a, offsets: vec![] });
+                self.manual_addr.clear();
+            }
+        });
+    }
+
+    fn save_table(&mut self, ask: bool) {
+        let path = match (&self.table_path, ask) {
+            (Some(p), false) => p.clone(),
+            _ => {
+                let dir = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Documents");
+                let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Cheat Engine table", &["CT"])
+                    .set_directory(dir)
+                    .set_file_name(format!("{}.CT", self.game_title))
+                    .save_file()
+                else {
+                    return;
+                };
+                p
+            }
+        };
+        let list: Vec<ct::SaveEntry> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let kind = match (&e.kind, &e.raw) {
+                    (_, Some(r)) => ct::SaveKind::Raw(r),
+                    (EntryKind::Value { ty, address, offsets }, _) => ct::SaveKind::Value { ty: *ty, address, offsets },
+                    (EntryKind::Group, _) => ct::SaveKind::Group,
+                    (EntryKind::Note(_), None) => return None,
+                };
+                Some(ct::SaveEntry { desc: &e.desc, depth: e.depth, kind })
+            })
+            .collect();
+        let n = list.len();
+        match std::fs::write(&path, ct::to_xml(&list)) {
+            Ok(()) => {
+                self.status = format!("Saved {n} entries to {}", path.display());
+                self.table_path = Some(path);
+            }
+            Err(e) => self.status = format!("Save failed: {e}"),
+        }
+    }
+
+    fn start_ptr_scan(&mut self) {
+        let Some(proc) = self.proc.clone() else { return };
+        let Ok(target) = u64::from_str_radix(self.ptr_target.trim().trim_start_matches("0x"), 16) else {
+            self.status = "Target must be a hex address.".into();
+            return;
+        };
+        let Ok(max_offset) = u64::from_str_radix(self.ptr_maxoff.trim().trim_start_matches("0x"), 16) else {
+            self.status = "Max offset must be hex.".into();
+            return;
+        };
+        let opts = FindOpts { max_level: self.ptr_levels, max_offset, main_only: self.ptr_main_only, max_results: 200_000 };
+        crate::log!(
+            "ptrscan start target={target:X} levels={} maxoff={max_offset:X} main_only={}",
+            opts.max_level,
+            opts.main_only
+        );
+        let progress = Arc::new(AtomicU64::new(0));
+        let stage = Arc::new(AtomicU64::new(0));
+        let (pr, st) = (progress.clone(), stage.clone());
+        let handle = std::thread::spawn(move || -> PtrJobResult {
+            let main = crate::mem::main_exe_name(proc.pid).unwrap_or_default();
+            let map = ptrscan::build_map(&proc, &main, &pr).map_err(|e| e.to_string())?;
+            st.store(1, Ordering::Relaxed);
+            let found = ptrscan::find_paths(&map, target, &opts, &pr);
+            let map_len = map.len();
+            drop(map);
+            st.store(2, Ordering::Relaxed);
+            // The game keeps running during the scan; drop chains that already broke.
+            let valid = ptrscan::rescan(&proc, &found, None, Some(target));
+            Ok((valid, map_len, found.len()))
+        });
+        self.ptr_job = Some(PtrJob { handle, progress, stage, started: Instant::now() });
+    }
+
+    fn save_ptr_list(&mut self) {
+        let dir = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Documents");
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("memtamer pointer list", &["ptrs"])
+            .set_directory(dir)
+            .set_file_name(format!("{} - {}.ptrs", self.game_title, self.ptr_desc))
+            .save_file()
+        else {
+            return;
+        };
+        let out = ptr_list_text(self.ptr_ty, &self.ptr_desc, &self.ptr_paths);
+        self.status = match std::fs::write(&path, out) {
+            Ok(()) => format!("Saved {} paths to {}", self.ptr_paths.len(), path.display()),
+            Err(e) => format!("Save failed: {e}"),
+        };
+    }
+
+    fn load_ptr_list(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("memtamer pointer list", &["ptrs"]).pick_file() else {
+            return;
+        };
+        self.load_ptr_file(&path);
+    }
+
+    fn autosave_ptrs(&self) {
+        let _ = std::fs::write(autosave_path(), ptr_list_text(self.ptr_ty, &self.ptr_desc, &self.ptr_paths));
+    }
+
+    fn load_ptr_file(&mut self, path: &std::path::Path) {
+        match std::fs::read_to_string(path) {
+            Ok(t) => {
+                let mut paths = Vec::new();
+                for l in t.lines() {
+                    if let Some(v) = l.strip_prefix("# type=") {
+                        if let Some(ty) = ValueType::from_ce(v) {
+                            self.ptr_ty = ty;
+                        }
+                    } else if let Some(v) = l.strip_prefix("# desc=") {
+                        self.ptr_desc = v.to_string();
+                    } else if let Some(p) = PtrPath::from_line(l) {
+                        paths.push(p);
+                    }
+                }
+                self.status = format!("Loaded {} pointer paths.", paths.len());
+                self.ptr_paths = paths;
+            }
+            Err(e) => self.status = format!("Load failed: {e}"),
+        }
+    }
+
+    fn rescan_ptrs(&mut self, bytes: Option<Vec<u8>>, addr: Option<u64>) {
+        let Some(proc) = &self.proc else { return };
+        let before = self.ptr_paths.len();
+        let kept = ptrscan::rescan(proc, &self.ptr_paths, bytes.as_deref(), addr);
+        crate::log!(
+            "ptr rescan value={:?} addr={:?}: {} -> {}",
+            bytes,
+            addr.map(|a| format!("{a:X}")),
+            before,
+            kept.len()
+        );
+        if kept.is_empty() {
+            // Never throw a list away on a rescan that matched nothing: it is
+            // usually a wrong value, a not-yet-loaded save, or paths that
+            // genuinely broke — the user should decide.
+            self.status = format!("No paths matched — kept all {before}. Check the value and that your save is loaded.");
+            return;
+        }
+        self.ptr_undo = Some(std::mem::replace(&mut self.ptr_paths, kept));
+        self.status = format!("Rescan: kept {} of {before} paths.", self.ptr_paths.len());
+        self.autosave_ptrs();
+    }
+
+    fn pointers(&mut self, ui: &mut egui::Ui) {
+        ui.label("Finds chains from the game's exe to a value, so it can be found again after the game restarts.");
+        ui.weak("Tip: click 🧭 next to an entry in the address list to fill this in.");
+        ui.add_space(4.0);
+        let busy = self.ptr_job.is_some();
+        egui::Grid::new("ptropts").num_columns(2).show(ui, |ui| {
+            ui.label("Name:");
+            ui.add(egui::TextEdit::singleline(&mut self.ptr_desc).desired_width(220.0));
+            ui.end_row();
+            ui.label("Target address:");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ptr_target).desired_width(160.0).hint_text("hex, e.g. 2EAB5DA8"),
+                );
+                egui::ComboBox::new("pty", "").selected_text(self.ptr_ty.label()).show_ui(ui, |ui| {
+                    for t in ValueType::ALL {
+                        ui.selectable_value(&mut self.ptr_ty, t, t.label());
+                    }
+                });
+            });
+            ui.end_row();
+            ui.label("Max levels:");
+            ui.add(egui::Slider::new(&mut self.ptr_levels, 1..=7));
+            ui.end_row();
+            ui.label("Max offset (hex):");
+            ui.add(egui::TextEdit::singleline(&mut self.ptr_maxoff).desired_width(80.0));
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut self.ptr_main_only, "Only start from the game's own exe (recommended)");
+            ui.end_row();
+        });
+        ui.horizontal(|ui| {
+            if ui.add_enabled(self.proc.is_some() && !busy, egui::Button::new("🧭 Find pointer paths")).clicked() {
+                self.start_ptr_scan();
+            }
+            if ui.add_enabled(!busy, egui::Button::new("📂 Load list…")).clicked() {
+                self.load_ptr_list();
+            }
+            if ui.add_enabled(!busy && !self.ptr_paths.is_empty(), egui::Button::new("💾 Save list…")).clicked() {
+                self.save_ptr_list();
+            }
+            if ui.add_enabled(!busy && self.ptr_undo.is_some(), egui::Button::new("↶ Undo rescan")).clicked() {
+                if let Some(prev) = self.ptr_undo.take() {
+                    self.ptr_paths = prev;
+                    self.autosave_ptrs();
+                    self.status = format!("Restored {} paths.", self.ptr_paths.len());
+                }
+            }
+            if ui.add_enabled(!busy && !self.ptr_paths.is_empty(), egui::Button::new("Clear")).clicked() {
+                self.ptr_paths.clear();
+                let _ = std::fs::remove_file(autosave_path());
+            }
+        });
+
+        if let Some(job) = &self.ptr_job {
+            let stage = match job.stage.load(Ordering::Relaxed) {
+                0 => "Mapping pointers…",
+                1 => "Searching for paths…",
+                _ => "Verifying…",
+            };
+            ui.label(format!("{stage} ({:.0}s)", job.started.elapsed().as_secs_f32()));
+            ui.add(egui::ProgressBar::new(job.progress.load(Ordering::Relaxed) as f32 / 1000.0).show_percentage());
+            return;
+        }
+        if self.ptr_paths.is_empty() {
+            return;
+        }
+
+        ui.separator();
+        ui.label(format!("{} pointer paths", self.ptr_paths.len()));
+        let can = self.proc.is_some();
+        ui.horizontal(|ui| {
+            ui.label("After restarting the game, find the value again, then keep paths where value =");
+            ui.add(egui::TextEdit::singleline(&mut self.ptr_value).desired_width(80.0));
+            if ui.add_enabled(can, egui::Button::new("Keep matching")).clicked() {
+                match self.ptr_ty.encode(&self.ptr_value) {
+                    Some(bytes) => self.rescan_ptrs(Some(bytes), None),
+                    None => self.status = "Enter the value to match.".into(),
+                }
+            }
+            if ui
+                .add_enabled(can, egui::Button::new("Keep → target address"))
+                .on_hover_text("Keep paths that lead to the address in the Target box")
+                .clicked()
+            {
+                match u64::from_str_radix(self.ptr_target.trim().trim_start_matches("0x"), 16) {
+                    Ok(t) => self.rescan_ptrs(None, Some(t)),
+                    Err(_) => self.status = "Target must be a hex address.".into(),
+                }
+            }
+        });
+
+        let proc = self.proc.clone();
+        let bases = proc.as_ref().map(ptrscan::module_bases).unwrap_or_default();
+        let ty = self.ptr_ty;
+        let mut add: Option<PtrPath> = None;
+        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+        egui::ScrollArea::vertical().id_salt("ptrs").auto_shrink([false, false]).show_rows(
+            ui,
+            row_h,
+            self.ptr_paths.len(),
+            |ui, range| {
+                egui::Grid::new("ptrgrid").striped(true).num_columns(3).show(ui, |ui| {
+                    for p in &self.ptr_paths[range] {
+                        let v = proc
+                            .as_ref()
+                            .and_then(|pr| {
+                                let a = p.resolve(pr, &bases)?;
+                                let mut b = [0u8; 8];
+                                pr.read(a, &mut b[..ty.size()]).ok()?;
+                                Some(ty.format(&b))
+                            })
+                            .unwrap_or_else(|| "??".into());
+                        ui.monospace(p.display());
+                        ui.label(v);
+                        if ui.small_button("+ add").clicked() {
+                            add = Some(p.clone());
+                        }
+                        ui.end_row();
+                    }
+                });
+            },
+        );
+        if let Some(p) = add {
+            let desc = self.ptr_desc.clone();
+            self.add_entry(desc, 0, EntryKind::Value { ty, address: p.address_expr(), offsets: p.offsets_hex() });
+            self.status = format!("Added {} to the address list.", p.display());
+        }
+    }
+
+    fn address_list(&mut self, ui: &mut egui::Ui) {
+        let proc = self.proc.clone();
+        let mut remove = None;
+        let mut ptr_req: Option<(u64, ValueType, String)> = None;
+        let mut freeze_changes: Vec<(u64, Option<FreezeTarget>)> = Vec::new();
+        let mut status = None;
+
+        egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("entries").striped(true).num_columns(6).min_col_width(20.0).show(ui, |ui| {
+                ui.strong("Freeze");
+                ui.strong("Description");
+                ui.strong("Address");
+                ui.strong("Type");
+                ui.strong("Value");
+                ui.label("");
+                ui.end_row();
+
+                for e in &mut self.entries {
+                    let indent = "    ".repeat(e.depth);
+                    match &e.kind {
+                        EntryKind::Group => {
+                            ui.label("");
+                            rename_cell(ui, &mut e.desc, &mut e.renaming, &format!("{indent}▸ "), true);
+                            ui.end_row();
+                            continue;
+                        }
+                        EntryKind::Note(n) => {
+                            ui.label("");
+                            ui.label(RichText::new(format!("{indent}{}", e.desc)).color(Color32::GRAY));
+                            ui.weak(n);
+                            ui.end_row();
+                            continue;
+                        }
+                        EntryKind::Value { .. } => {}
+                    }
+                    let EntryKind::Value { ty, address, offsets } = &e.kind else { unreachable!() };
+                    let ty = *ty;
+                    let resolved = proc.as_ref().map(|p| ct::resolve(p, address, offsets));
+                    let (addr_txt, val_bytes) = match &resolved {
+                        None => ("—".to_string(), None),
+                        Some(Ok(a)) => {
+                            let mut b = [0u8; 8];
+                            let ok = proc.as_ref().unwrap().read(*a, &mut b[..ty.size()]).is_ok();
+                            (format!("{a:X}"), ok.then_some(b))
+                        }
+                        Some(Err(err)) => (format!("⚠ {err}"), None),
+                    };
+
+                    let was = e.frozen;
+                    ui.add_enabled(val_bytes.is_some() || e.frozen, egui::Checkbox::without_text(&mut e.frozen));
+                    if e.frozen != was {
+                        let t = val_bytes.map(|b| FreezeTarget {
+                            address: address.clone(),
+                            offsets: offsets.clone(),
+                            bytes: b[..ty.size()].to_vec(),
+                        });
+                        crate::log!(
+                            "Freeze {} '{}' @ {addr_txt} value={}",
+                            if e.frozen { "ON" } else { "OFF" },
+                            e.desc,
+                            val_bytes.map(|b| ty.format(&b)).unwrap_or_else(|| "??".into())
+                        );
+                        freeze_changes.push((e.id, if e.frozen { t } else { None }));
+                    }
+                    rename_cell(ui, &mut e.desc, &mut e.renaming, &indent, false);
+                    let shown = if offsets.is_empty() { addr_txt.clone() } else { format!("P→{addr_txt}") };
+                    ui.monospace(shown).on_hover_text(format!("{address}  offsets: {offsets:?}"));
+                    ui.label(ty.label());
+
+                    // Value: click to edit, Enter to write.
+                    let cur = val_bytes.map(|b| ty.format(&b)).unwrap_or_else(|| "??".into());
+                    if let Some(buf) = &mut e.edit {
+                        let r = ui.add(egui::TextEdit::singleline(buf).desired_width(110.0));
+                        // Commit when the box loses focus (Enter or clicking away); Escape cancels.
+                        let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        let commit = r.lost_focus() && !cancel && buf.trim() != cur;
+                        if commit {
+                            if let (Some(bytes), Some(Ok(a))) = (ty.encode(buf), &resolved) {
+                                let p = proc.as_ref().unwrap();
+                                let res = p.write(*a, &bytes);
+                                crate::log!(
+                                    "Edit '{}' @ {a:X} ({}) {} -> '{}' : {}",
+                                    e.desc, ty.label(), cur, buf,
+                                    match &res { Ok(()) => "write OK".to_string(), Err(err) => format!("WRITE FAILED: {err}") }
+                                );
+                                if res.is_ok() {
+                                    verify_write(p.clone(), *a, ty, e.desc.clone());
+                                    status = Some(format!("Wrote {buf} to {a:X} — see log for read-back"));
+                                }
+                                match res {
+                                    Ok(()) => {
+                                        if e.frozen {
+                                            freeze_changes.push((
+                                                e.id,
+                                                Some(FreezeTarget {
+                                                    address: address.clone(),
+                                                    offsets: offsets.clone(),
+                                                    bytes,
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                    Err(err) => status = Some(format!("Write failed: {err}")),
+                                }
+                            } else {
+                                crate::log!("Edit '{}': invalid value '{}' or unresolved address ({addr_txt})", e.desc, buf);
+                                status = Some("Invalid value or address.".into());
+                            }
+                            e.edit = None;
+                        } else if r.lost_focus() {
+                            e.edit = None;
+                        } else {
+                            r.request_focus();
+                        }
+                    } else {
+                        let col = if e.frozen { Color32::LIGHT_BLUE } else { ui.visuals().text_color() };
+                        if ui.add(egui::Label::new(RichText::new(&cur).color(col)).sense(egui::Sense::click()))
+                            .on_hover_text("Click to edit")
+                            .clicked()
+                        {
+                            e.edit = Some(cur.clone());
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if let Some(Ok(a)) = &resolved {
+                            if ui.small_button("🧭").on_hover_text("Find pointer paths to this value").clicked() {
+                                ptr_req = Some((*a, ty, e.desc.clone()));
+                            }
+                        }
+                        if ui.small_button("✖").on_hover_text("Remove").clicked() {
+                            remove = Some(e.id);
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+
+        let mut f = self.freeze.lock().unwrap();
+        for (id, t) in freeze_changes {
+            match t {
+                Some(t) => {
+                    f.targets.insert(id, t);
+                }
+                None => {
+                    f.targets.remove(&id);
+                }
+            }
+        }
+        if let Some(id) = remove {
+            f.targets.remove(&id);
+            self.entries.retain(|e| e.id != id);
+        }
+        drop(f);
+        if let Some(s) = status {
+            self.status = s;
+        }
+        if let Some((a, ty, desc)) = ptr_req {
+            self.ptr_target = format!("{a:X}");
+            self.ptr_ty = ty;
+            self.ptr_desc = desc;
+            self.tab = Tab::Pointers;
+        }
+    }
+}
+
+fn autosave_path() -> PathBuf {
+    crate::log::path().with_file_name("last.ptrs")
+}
+
+fn ptr_list_text(ty: ValueType, desc: &str, paths: &[PtrPath]) -> String {
+    let mut out = format!("# memtamer pointer list\n# type={}\n# desc={}\n", ty.label(), desc);
+    for p in paths {
+        out.push_str(&p.to_line());
+        out.push('\n');
+    }
+    out
+}
+
+/// Description cell: double-click to rename, Enter/click away to keep, Escape to cancel.
+fn rename_cell(ui: &mut egui::Ui, desc: &mut String, renaming: &mut Option<String>, prefix: &str, strong: bool) {
+    if let Some(buf) = renaming {
+        let r = ui.add(egui::TextEdit::singleline(buf).desired_width(200.0));
+        if r.lost_focus() {
+            if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && !buf.trim().is_empty() {
+                *desc = buf.trim().to_string();
+            }
+            *renaming = None;
+        } else {
+            r.request_focus();
+        }
+    } else {
+        let text = format!("{prefix}{desc}");
+        let rt = if strong { RichText::new(text).strong() } else { RichText::new(text) };
+        if ui.add(egui::Label::new(rt).sense(egui::Sense::click())).on_hover_text("Double-click to rename").double_clicked() {
+            *renaming = Some(desc.clone());
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.tick(&ctx);
+
+        let locked = crate::guard::locked();
+        egui::Panel::top("top").show(ui, |ui| {
+            if locked {
+                egui::Frame::new().fill(Color32::from_rgb(120, 20, 20)).inner_margin(6.0).show(ui, |ui| {
+                    ui.colored_label(
+                        Color32::WHITE,
+                        format!("⛔ Anti-cheat lockdown — memory access disabled. {}", crate::guard::reason()),
+                    );
+                });
+            }
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!locked, |ui| self.top_bar(ui));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Scanner, "🔍 Scanner");
+                ui.selectable_value(&mut self.tab, Tab::Table, "📋 Cheat table / address list");
+                ui.selectable_value(&mut self.tab, Tab::Pointers, "🧭 Pointers");
+                ui.selectable_value(&mut self.tab, Tab::Unreal, "🧩 Unreal");
+            });
+            ui.add_space(2.0);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(&self.status);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let n = self.freeze.lock().unwrap().targets.len();
+                    if n > 0 {
+                        ui.colored_label(Color32::LIGHT_BLUE, format!("❄ {n} frozen"));
+                    }
+                });
+            });
+        });
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            Tab::Scanner => {
+                self.scanner(ui);
+                ui.separator();
+                ui.heading("Address list");
+                self.address_list(ui);
+            }
+            Tab::Table => {
+                self.table_tools(ui);
+                ui.separator();
+                self.address_list(ui);
+            }
+            Tab::Pointers => self.pointers(ui),
+            Tab::Unreal => {
+                let proc = self.proc.clone();
+                self.ue_view.ui(ui, proc.as_ref());
+                for r in std::mem::take(&mut self.ue_view.adds) {
+                    self.status = format!("Added '{}' to the address list.", r.desc);
+                    crate::log!("UE add '{}' {} {:?}", r.desc, r.address, r.offsets);
+                    self.add_entry(r.desc, 0, EntryKind::Value { ty: r.ty, address: r.address, offsets: r.offsets });
+                }
+                if let Some(s) = self.ue_view.status.take() {
+                    self.status = s;
+                }
+            }
+        });
+    }
+}
