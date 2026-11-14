@@ -8,8 +8,11 @@
 //! Assembling and injecting come in later steps; this only understands
 //! the text.
 
+pub mod asm;
 pub mod check;
 pub mod lua;
+pub mod offline;
+pub mod pe;
 
 use std::collections::HashMap;
 

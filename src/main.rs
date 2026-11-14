@@ -55,6 +55,19 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("--aa-asm") {
+        // Offline: assemble a table's scripts against the game exe/dll on disk.
+        let (Some(table), Some(module)) = (args.get(2), args.get(3)) else {
+            eprintln!("usage: memtamer --aa-asm <table.CT> <game.exe|module.dll>");
+            return Ok(());
+        };
+        match (ct::load(std::path::Path::new(table)), aa::pe::load(std::path::Path::new(module))) {
+            (Ok(entries), Ok(img)) => println!("{}", aa::offline::run(&entries, img)),
+            (Err(e), _) => eprintln!("{table}: {e}"),
+            (_, Err(e)) => eprintln!("{module}: {e}"),
+        }
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--selftest") {
         selftest(args.get(2).and_then(|p| p.parse().ok()));
         return Ok(());

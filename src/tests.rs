@@ -334,3 +334,121 @@ mod aa_parse {
         assert_eq!(idents("dword ptr [rsi+38],(float)100"), vec!["dword", "ptr", "rsi", "38", "100"]);
     }
 }
+
+mod aa_asm {
+    use crate::aa::{self, asm::{self, Env}};
+    use std::collections::HashMap;
+
+    /// Game "module" at 0x140000000 with fake code; allocations above it.
+    struct Mock {
+        code: Vec<u8>,
+        next: u64,
+    }
+    const BASE: u64 = 0x1_4000_0000;
+    impl Env for Mock {
+        fn bitness(&self) -> u32 {
+            64
+        }
+        fn read(&self, a: u64, len: usize) -> Result<Vec<u8>, String> {
+            let o = (a - BASE) as usize;
+            self.code.get(o..o + len).map(|s| s.to_vec()).ok_or("oob".into())
+        }
+        fn symbol(&self, n: &str) -> Option<u64> {
+            n.eq_ignore_ascii_case("Game.exe").then_some(BASE)
+        }
+        fn aob_scan_module(&self, _m: &str, pat: &[Option<u8>]) -> Result<u64, String> {
+            crate::aa::pe::find(&self.code, pat, 1).first().map(|&o| BASE + o as u64).ok_or("nf".into())
+        }
+        fn aob_scan(&self, p: &[Option<u8>]) -> Result<u64, String> {
+            self.aob_scan_module("", p)
+        }
+        fn aob_scan_region(&self, _: u64, _: u64, p: &[Option<u8>]) -> Result<u64, String> {
+            self.aob_scan_module("", p)
+        }
+        fn aob_scan_function(&self, _: &str, p: &[Option<u8>]) -> Result<u64, String> {
+            self.aob_scan_module("", p)
+        }
+        fn alloc(&mut self, size: u64, _near: Option<u64>) -> Result<u64, String> {
+            let a = self.next;
+            self.next += (size + 0xFFF) & !0xFFF;
+            Ok(a)
+        }
+    }
+
+    fn one(src: &str) -> Vec<u8> {
+        let mut env = Mock { code: vec![0; 64], next: BASE + 0x10_0000 };
+        let s = aa::parse(&format!("[ENABLE]\nalloc(m,100)\nm:\n{src}\n[DISABLE]\n"));
+        let out = asm::assemble(&s.enable, &mut env, &HashMap::new()).unwrap_or_else(|e| panic!("{src}: {e}"));
+        out.writes[0].1.clone()
+    }
+
+    #[test]
+    fn encodings_from_real_tables() {
+        assert_eq!(one("movss xmm1,[rcx+00000924]"), [0xF3, 0x0F, 0x10, 0x89, 0x24, 0x09, 0, 0]);
+        assert_eq!(one("mov dword ptr [rsi+38],000003E7"), [0xC7, 0x46, 0x38, 0xE7, 0x03, 0, 0]);
+        assert_eq!(one("cmp dword ptr [rsi+3C],00"), [0x83, 0x7E, 0x3C, 0x00]);
+        assert_eq!(one("imul esi,esi,38"), [0x6B, 0xF6, 0x38]);
+        assert_eq!(one("mov [rsp+000000D8],r12"), [0x4C, 0x89, 0xA4, 0x24, 0xD8, 0, 0, 0]);
+        assert_eq!(one("movq xmm2,r11"), [0x66, 0x49, 0x0F, 0x6E, 0xD3]);
+        assert_eq!(one("add eax,-03"), [0x83, 0xC0, 0xFD]);
+        assert_eq!(one("pushfq"), [0x9C]);
+        assert_eq!(one("call qword ptr [rax+000007C8]"), [0xFF, 0x90, 0xC8, 0x07, 0, 0]);
+        assert_eq!(one("mov r11,00000000495BBA00"), [0x49, 0xC7, 0xC3, 0x00, 0xBA, 0x5B, 0x49]);
+        assert_eq!(one("dd (float)1"), 1.0f32.to_bits().to_le_bytes());
+        assert_eq!(one("dq (double)999999"), 999999f64.to_bits().to_le_bytes());
+        assert_eq!(one("db 'AB' 00"), [0x41, 0x42, 0x00]);
+    }
+
+    #[test]
+    fn injection_layout_labels_and_rip_relative() {
+        // Original game code: movss [rcx+8F0],xmm1 (8 bytes) found by AOB.
+        let mut code = vec![0xCC; 64];
+        code[16..24].copy_from_slice(&[0xF3, 0x0F, 0x11, 0x89, 0xF0, 0x08, 0, 0]);
+        let mut env = Mock { code, next: BASE + 0x10_0000 };
+        let src = "[ENABLE]\naobscanmodule(inj,Game.exe,F3 0F 11 89 F0 08 00 00)\nalloc(newmem,$1000,inj)\nlabel(return)\nlabel(flag)\nnewmem:\n  cmp byte ptr [flag],01\n  jz return\n  jmp far return\nflag:\n  db 01\ninj:\n  jmp newmem\n  nop 3\nreturn:\nregistersymbol(flag)\n[DISABLE]\n";
+        let s = aa::parse(src);
+        let out = asm::assemble(&s.enable, &mut env, &HashMap::new()).unwrap();
+        let newmem = BASE + 0x10_0000;
+        let ret = BASE + 16 + 8;
+        let (a0, cave, _) = &out.writes[0];
+        assert_eq!(*a0, newmem);
+        // cmp byte ptr [rip+X],1: X points at `flag`
+        assert_eq!(&cave[..2], &[0x80, 0x3D]);
+        let flag = out.symbols["flag"];
+        let rel = i32::from_le_bytes(cave[2..6].try_into().unwrap()) as i64;
+        assert_eq!((newmem + 7) as i64 + rel, flag as i64);
+        // jz return: forward reference → rel32
+        assert_eq!(&cave[7..9], &[0x0F, 0x84]);
+        let rel = i32::from_le_bytes(cave[9..13].try_into().unwrap()) as i64;
+        assert_eq!((newmem + 13) as i64 + rel, ret as i64);
+        // jmp far: FF 25 00000000 + absolute target
+        assert_eq!(&cave[13..19], &[0xFF, 0x25, 0, 0, 0, 0]);
+        assert_eq!(u64::from_le_bytes(cave[19..27].try_into().unwrap()), ret);
+        assert_eq!(cave[27], 0x01);
+        // Patch: jmp rel32 to newmem + 3 nops = exactly the 8 original bytes.
+        let (a1, patch, _) = &out.writes[1];
+        assert_eq!(*a1, BASE + 16);
+        assert_eq!(patch.len(), 8);
+        assert_eq!(patch[0], 0xE9);
+        assert_eq!(&patch[5..], &[0x90, 0x90, 0x90]);
+        assert_eq!(out.register, vec![("flag".to_string(), flag)]);
+    }
+
+    #[test]
+    fn assert_rejects_changed_code() {
+        let mut env = Mock { code: vec![0x90; 64], next: BASE + 0x10_0000 };
+        let s = aa::parse("[ENABLE]\nassert(Game.exe+10,FF 8F)\n[DISABLE]\n");
+        let e = asm::assemble(&s.enable, &mut env, &HashMap::new()).unwrap_err();
+        assert!(e.contains("assert failed"), "{e}");
+    }
+
+    #[test]
+    fn expressions() {
+        let res = |n: &str, _l: bool| (n == "AbioticFactor-Win64-Shipping.exe").then_some(0x1_4000_0000);
+        let rd = |_a: u64| -> Result<u64, String> { Ok(0) };
+        assert_eq!(asm::eval("AbioticFactor-Win64-Shipping.exe+10", &res, &rd).unwrap(), 0x1_4000_0010);
+        assert_eq!(asm::eval("$1000", &res, &rd).unwrap(), 0x1000);
+        assert_eq!(asm::eval("#100", &res, &rd).unwrap(), 100);
+        assert_eq!(asm::eval("10-2*3", &res, &rd).unwrap(), 0x10 - 6);
+    }
+}
