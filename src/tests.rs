@@ -547,3 +547,63 @@ mod aa_lua_exec {
         assert_eq!(h.read(0x2000, 4).unwrap(), 1.5f32.to_le_bytes());
     }
 }
+
+mod aa_stale {
+    use crate::aa::stale::*;
+
+    const SCRIPT: &str = "{ Game   : AbioticFactor-Win64-Shipping.exe\n  Version: 1.4.0.28206\n  Date   : 2025-05-17\n  Author : Vater\n}\n[ENABLE]\nnewmem:\n  movsd xmm1,[r14+A90]  // max Hunger\n  movsd [r14+A88],xmm1  // current Hunger\n  mov r13,[r14+00000A00]  // CharacterInventory\n  mov rsi,[r13+000000B0]  // CurrentInventory.AllocatorInstance\n  movss xmm1,[rcx+00000924] //MaxStamina\n[DISABLE]\n{\n// ---------- INJECTING HERE ----------\nAbioticFactor-Win64-Shipping.UFoo::Bar+1B: F3 0F 11 89 20 09 00 00     - movss [rcx+00000920],xmm1\n// ---------- DONE INJECTING  ----------\n}\n";
+
+    fn af_index() -> FieldIndex {
+        // Offsets from the installed build (read via the Unreal reader on 2026-11-15).
+        let mut ix = FieldIndex::default();
+        for (n, o) in [("CurrentHunger", 0xA58), ("MaxHunger", 0xA60), ("CurrentFatigue", 0xA88), ("MaxFatigue", 0xA90), ("CharacterInventory", 0x9D0), ("CurrentStamina", 0x8F0), ("MaxStamina", 0x8F4)] {
+            ix.insert("Abiotic_PlayerCharacter_C", n, o);
+        }
+        ix.insert("Abiotic_InventoryComponent_C", "CurrentInventory", 0xB0);
+        ix
+    }
+
+    #[test]
+    fn header_and_dates() {
+        let h = header(SCRIPT);
+        assert_eq!(h.version.as_deref(), Some("1.4.0.28206"));
+        assert_eq!(h.date.as_deref(), Some("2025-05-17"));
+        assert_eq!(fmt_days(parse_date("2025-05-17").unwrap()), "2025-05-17");
+        assert_eq!(parse_date("17.05.2025"), parse_date("2025-05-17"));
+        let updated = parse_date("2026-11-09");
+        assert_eq!(check_dates(&h, updated, false).unwrap().level, Level::Warn);
+        assert_eq!(check_dates(&h, updated, true).unwrap().level, Level::Info);
+        assert!(check_dates(&h, parse_date("2025-05-17"), false).is_none());
+    }
+
+    #[test]
+    fn field_names_catch_the_abiotic_incident() {
+        let notes = field_notes(SCRIPT);
+        assert_eq!(notes.len(), 5);
+        let f = check_fields(&notes, &af_index());
+        let text: Vec<&str> = f.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(f.len(), 4, "{text:#?}"); // CurrentInventory at +B0 is right
+        assert!(text[0].contains("MaxHunger is at +A60"), "{}", text[0]);
+        assert!(text[1].contains("CurrentHunger is at +A58"));
+        assert!(text[2].contains("CharacterInventory is at +9D0"));
+        assert!(text[3].contains("MaxStamina is at +8F4"));
+    }
+
+    #[test]
+    fn original_code_offset_drift() {
+        let notes = inject_notes(SCRIPT);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].bytes, [0xF3, 0x0F, 0x11, 0x89, 0x20, 0x09, 0, 0]);
+        // Installed game: movss [rcx+8F0],xmm1 — same instruction, new offset.
+        let ours = vec![(0x1_4000_0000u64, vec![0xF3, 0x0F, 0x11, 0x89, 0xF0, 0x08, 0, 0, 0x90])];
+        let f = check_code(&notes, &ours, 64);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].text.contains("movss [rcx+8F0],xmm1"), "{}", f[0].text);
+        // Unrelated instruction sharing a REX prefix: no finding.
+        let other = vec![(0x1_4000_0000u64, vec![0x48, 0x8B, 0xD9, 0x83, 0xC0, 0xFD])];
+        assert!(check_code(&notes, &other, 64).is_empty());
+        // Identical bytes: no finding.
+        let same = vec![(0x1_4000_0000u64, notes[0].bytes.clone())];
+        assert!(check_code(&notes, &same, 64).is_empty());
+    }
+}

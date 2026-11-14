@@ -14,6 +14,7 @@ pub mod live;
 pub mod lua;
 pub mod offline;
 pub mod pe;
+pub mod stale;
 pub mod symbols;
 
 use std::collections::HashMap;

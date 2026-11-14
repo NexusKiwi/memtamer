@@ -54,6 +54,8 @@ pub struct LiveEnv<'a> {
     modules: Vec<Module>,
     /// Allocations made while assembling (freed again if the script fails).
     pub allocated: Vec<(u64, u64)>,
+    /// Dry run (stale-table preflight): fake cave addresses, nothing allocated.
+    pub dry: bool,
 }
 
 impl<'a> LiveEnv<'a> {
@@ -77,7 +79,7 @@ impl<'a> LiveEnv<'a> {
         // The game exe first (bare `Class::Fn` names resolve there).
         let main = crate::mem::main_exe_name(proc.pid).unwrap_or_default().to_ascii_lowercase();
         modules.sort_by_key(|m| (m.name.to_ascii_lowercase() != main, m.start));
-        LiveEnv { proc, registered, modules, allocated: Vec::new() }
+        LiveEnv { proc, registered, modules, allocated: Vec::new(), dry: false }
     }
 
     fn module(&self, name: &str) -> Option<&Module> {
@@ -161,6 +163,12 @@ impl Env for LiveEnv<'_> {
         self.scan_range(start, end, pat).ok_or_else(|| format!("pattern not found inside {func}"))
     }
     fn alloc(&mut self, size: u64, near: Option<u64>) -> Result<u64, String> {
+        if self.dry {
+            let base = near.or(self.modules.first().map(|m| m.start)).unwrap_or(0x1000_0000) & !0xFFFF;
+            let a = base.wrapping_sub(0x1000_0000).wrapping_add(self.allocated.len() as u64 * 0x10000);
+            self.allocated.push((a, size));
+            return Ok(a);
+        }
         let a = self.proc.alloc_near(size, near).map_err(|e| e.to_string())?;
         self.allocated.push((a, size));
         Ok(a)
@@ -282,6 +290,63 @@ fn free_later(proc: &Process, allocs: Vec<(u64, u64)>) {
             }
         }
     });
+}
+
+/// Instructions as text, for messages.
+pub fn disasm(bytes: &[u8], ip: u64, bits: u32) -> String {
+    use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
+    let mut d = Decoder::with_ip(bits, bytes, ip, DecoderOptions::NONE);
+    let mut f = IntelFormatter::new();
+    f.options_mut().set_hex_prefix("");
+    f.options_mut().set_hex_suffix("");
+    let mut parts = Vec::new();
+    while d.can_decode() {
+        let mut s = String::new();
+        f.format(&d.decode(), &mut s);
+        parts.push(s);
+    }
+    parts.join(" ; ")
+}
+
+/// Stale-table preflight for one script: dry-assembles [ENABLE] (no
+/// allocation, no writes) and runs the date / original-code / field-name
+/// checks. `fields` is the game's Unreal reflection index, if available.
+pub fn preflight(proc: &Process, registered: &HashMap<String, u64>, src: &str, fields: Option<&super::stale::FieldIndex>) -> Vec<super::stale::Finding> {
+    use super::stale;
+    let mut out = Vec::new();
+    let h = stale::header(src);
+    let env = LiveEnv::new(proc, registered);
+    let exe_days = env.modules.first().and_then(|m| stale::file_days(std::path::Path::new(&m.path)));
+    drop(env);
+    let script = parse(src);
+    let lines = asm_lines(&script.enable);
+    let has_assert = lines.iter().any(|l| matches!(&l.stmt, Stmt::Directive { name, .. } if name == "assert"));
+    let mut assembled = false;
+    if !lines.is_empty() {
+        let mut env = LiveEnv::new(proc, registered);
+        env.dry = true;
+        if let Ok(o) = asm::assemble(&lines, &mut env, &HashMap::new()) {
+            assembled = true;
+            let fake = env.allocated.clone();
+            let bits = env.bitness();
+            let mine = |a: u64| fake.iter().any(|(s, n)| a >= *s && a < s + n);
+            let originals: Vec<(u64, Vec<u8>)> = o
+                .writes
+                .iter()
+                .filter(|w| !mine(w.0))
+                .filter_map(|(a, b, _)| {
+                    let mut buf = vec![0u8; b.len() + 16];
+                    proc.read(*a, &mut buf).ok().map(|_| (*a, buf))
+                })
+                .collect();
+            out.extend(stale::check_code(&stale::inject_notes(src), &originals, bits));
+        }
+    }
+    out.extend(stale::check_dates(&h, exe_days, has_assert && assembled));
+    if let Some(ix) = fields {
+        out.extend(stale::check_fields(&stale::field_notes(src), ix));
+    }
+    out
 }
 
 impl Runtime {

@@ -678,6 +678,13 @@ pub struct UeCtx {
     roots: Vec<Root>,
 }
 
+impl UeCtx {
+    /// The raw reflection reader (for the stale-table field check).
+    pub fn reader(&self) -> &Ue {
+        &self.ue
+    }
+}
+
 pub enum UNode {
     Obj { base: u64, st: u64, offs: Vec<u64> },
     Struct { base: u64, st: u64, offs: Vec<u64> },

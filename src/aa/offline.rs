@@ -267,6 +267,25 @@ pub fn run(entries: &[CtEntry], img: Image, path: &std::path::Path) -> String {
         for (n, a) in &out.register {
             env.symbols.insert(n.clone(), *a);
         }
+        // Stale-table checks that work without the running game.
+        {
+            use super::stale;
+            let asserted = script.enable.iter().any(|l| matches!(&l.stmt, Stmt::Directive { name, .. } if name == "assert"));
+            let mut findings: Vec<stale::Finding> = stale::check_dates(&stale::header(e.script.as_deref().unwrap_or("")), stale::file_days(path), asserted).into_iter().collect();
+            let originals: Vec<(u64, Vec<u8>)> = out
+                .writes
+                .iter()
+                .filter(|w| in_img(w.0))
+                .map(|(a, b, _)| {
+                    let o = (*a - base) as usize;
+                    (*a, original[o..(o + b.len() + 16).min(original.len())].to_vec())
+                })
+                .collect();
+            findings.extend(stale::check_code(&stale::inject_notes(e.script.as_deref().unwrap_or("")), &originals, bits));
+            for f in findings {
+                lines.push(format!("      {} {}", if f.level == stale::Level::Warn { "⚠" } else { "ℹ" }, f.text));
+            }
+        }
         if good {
             ok_count += 1;
         }

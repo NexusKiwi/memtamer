@@ -93,7 +93,7 @@ fn main() -> eframe::Result {
                 }
                 Err(err) => println!("enable '{n}' FAILED: {err}"),
             }
-            std::thread::sleep(std::time::Duration::from_secs(secs));
+            watch(&p, &rt, secs);
         }
         for n in names.iter().rev() {
             let e = find(n);
@@ -102,9 +102,37 @@ fn main() -> eframe::Result {
                 Err(err) => println!("disable '{n}' FAILED: {err}"),
             }
             active.remove(&e.id.unwrap());
-            std::thread::sleep(std::time::Duration::from_secs(secs));
+            watch(&p, &rt, secs);
         }
         std::thread::sleep(std::time::Duration::from_secs(3)); // let deferred frees run
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--aa-verify") {
+        // Live stale-table check of every script (no changes to the game).
+        guard::refresh();
+        let pid: i32 = args[2].parse().expect("pid");
+        let entries = ct::load(std::path::Path::new(&args[3])).expect("table");
+        let p = mem::Process::open(pid).expect("open");
+        let t = std::time::Instant::now();
+        let fields = match ue::Ue::attach(p.clone()) {
+            Ok(u) => {
+                let ix = aa::stale::FieldIndex::from_unreal(&u);
+                println!("Unreal reflection: {} properties indexed in {:.1?}", ix.len(), t.elapsed());
+                Some(ix)
+            }
+            Err(e) => {
+                println!("not an Unreal game (or not readable): {e}");
+                None
+            }
+        };
+        let reg = std::collections::HashMap::new();
+        for e in entries.iter().filter(|e| matches!(e.kind, ct::Kind::Script)) {
+            let f = aa::live::preflight(&p, &reg, e.script.as_deref().unwrap_or(""), fields.as_ref());
+            println!("\n{} {}", if f.iter().any(|x| x.level == aa::stale::Level::Warn) { "⚠" } else { "✓" }, e.desc);
+            for x in f {
+                println!("    {}", x.text);
+            }
+        }
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("--selftest-alloc") {
@@ -524,5 +552,44 @@ fn selftest(pid: Option<i32>) {
         let mut b = [0u8; 4];
         let _ = p.read(r.start, &mut b);
         println!("write-back to read-only code page {:#X}: {:?}", r.start, p.write(r.start, &b));
+    }
+}
+
+/// `--aa-run` helper: sleep `secs`, printing MEMTAMER_AA_WATCH values every 2 s.
+/// Format: "name=expr:type;..." with type f32|f64|i32|u8|i64, expr using registered symbols.
+fn watch(p: &mem::Process, rt: &aa::live::Runtime, secs: u64) {
+    let spec = std::env::var("MEMTAMER_AA_WATCH").unwrap_or_default();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if !spec.is_empty() {
+            let mut line = Vec::new();
+            for w in spec.split(';').filter(|w| !w.is_empty()) {
+                let (name, rest) = w.split_once('=').unwrap_or((w, w));
+                let (expr, ty) = rest.rsplit_once(':').unwrap_or((rest, "i64"));
+                let res = |n: &str, _l: bool| rt.registered.get(&n.to_ascii_lowercase()).copied();
+                let rd = |a: u64| -> Result<u64, String> {
+                    let mut b = [0u8; 8];
+                    p.read(a, &mut b).map_err(|e| e.to_string())?;
+                    Ok(u64::from_le_bytes(b))
+                };
+                let v = aa::asm::eval(expr, &res, &rd).and_then(|a| {
+                    let mut b = [0u8; 8];
+                    p.read(a, &mut b).map_err(|e| e.to_string())?;
+                    Ok(match ty {
+                        "f32" => format!("{:.1}", f32::from_le_bytes(b[..4].try_into().unwrap())),
+                        "f64" => format!("{:.1}", f64::from_le_bytes(b)),
+                        "i32" => format!("{}", i32::from_le_bytes(b[..4].try_into().unwrap())),
+                        "u8" => format!("{}", b[0]),
+                        _ => format!("{:X}", u64::from_le_bytes(b)),
+                    })
+                });
+                line.push(format!("{name}={}", v.unwrap_or_else(|_| "-".into())));
+            }
+            println!("    {}", line.join("  "));
+        }
+        if std::time::Instant::now() >= end {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2).min(end - std::time::Instant::now()));
     }
 }

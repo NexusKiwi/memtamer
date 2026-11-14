@@ -230,6 +230,12 @@ pub struct App {
     freeze: Arc<Mutex<FreezeState>>,
     /// Auto Assembler scripts running in the attached game.
     scripts: crate::aa::live::Runtime,
+    /// Script waiting for "enable anyway" after the stale-table check warned.
+    script_confirm: Option<(u64, String, Vec<crate::aa::stale::Finding>)>,
+    /// Scripts the user chose to enable despite warnings (this attach).
+    script_ok: std::collections::HashSet<u64>,
+    /// The game's Unreal property index for the field-name check (built once per attach).
+    field_index: Option<Arc<crate::aa::stale::FieldIndex>>,
     table_path: Option<PathBuf>,
     game_title: String,
 
@@ -297,6 +303,9 @@ impl App {
             waiting_for: None,
             proc: None,
             scripts: Default::default(),
+            script_confirm: None,
+            script_ok: Default::default(),
+            field_index: None,
             proc_label: String::new(),
             last_ac_check: Instant::now(),
             status: format!("Pick a running game or launch one. Log: {}", crate::log::path().display()),
@@ -393,6 +402,9 @@ impl App {
             }
         }
         self.scripts = Default::default();
+        self.script_confirm = None;
+        self.script_ok.clear();
+        self.field_index = None;
         self.proc = None;
         self.proc_label.clear();
         self.results = None;
@@ -430,6 +442,20 @@ impl App {
             }
             let src = src.clone();
             let desc = self.entries[i].desc.clone();
+            // Stale-table guard: check before the first enable of each script.
+            if on && !self.script_ok.contains(&id) {
+                let fields = self.game_fields(&proc);
+                let findings = crate::aa::live::preflight(&proc, &self.scripts.registered, &src, fields.as_deref());
+                for f in &findings {
+                    crate::log!("stale check '{desc}': {:?}: {}", f.level, f.text);
+                }
+                if findings.iter().any(|f| f.level == crate::aa::stale::Level::Warn) {
+                    self.script_confirm = Some((id, desc.clone(), findings));
+                    self.status = format!("'{desc}' may not match your game version — see the warning.");
+                    return;
+                }
+                self.script_ok.insert(id);
+            }
             let rec = self.records();
             let t = Instant::now();
             let r = if on { self.scripts.enable(&proc, id, &src, &rec) } else { self.scripts.disable(&proc, id, &rec) };
@@ -456,6 +482,67 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// The game's Unreal property index (None for non-Unreal games or while loading).
+    fn game_fields(&mut self, proc: &Process) -> Option<Arc<crate::aa::stale::FieldIndex>> {
+        if self.field_index.is_none() {
+            let ctx = self.ue_view.engine(proc).ok()?;
+            let t = Instant::now();
+            let ix = crate::aa::stale::FieldIndex::from_unreal(ctx.reader());
+            crate::log!("stale check: indexed {} Unreal properties in {:.1?}", ix.len(), t.elapsed());
+            self.field_index = Some(Arc::new(ix));
+        }
+        self.field_index.clone()
+    }
+
+    fn script_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some((id, desc, findings)) = &self.script_confirm else { return };
+        let (id, desc) = (*id, desc.clone());
+        let mut choice: Option<bool> = None;
+        egui::Window::new("⚠ This script may not match your game version")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 80.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&desc).strong());
+                ui.add_space(4.0);
+                for f in findings {
+                    let (icon, color) = match f.level {
+                        crate::aa::stale::Level::Warn => ("⚠", Color32::from_rgb(230, 170, 60)),
+                        crate::aa::stale::Level::Info => ("ℹ", Color32::GRAY),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(color, icon);
+                        ui.label(&f.text);
+                    });
+                }
+                ui.add_space(6.0);
+                ui.label("A script written for another version can change the wrong values or crash the game later — even if it seems to work. Only continue if you know this table was updated for your game.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        choice = Some(false);
+                    }
+                    if ui.button(RichText::new("Enable anyway").color(Color32::from_rgb(230, 120, 60))).clicked() {
+                        choice = Some(true);
+                    }
+                });
+            });
+        match choice {
+            Some(true) => {
+                crate::log!("stale check: user chose to enable '{desc}' anyway");
+                self.script_confirm = None;
+                self.script_ok.insert(id);
+                self.toggle_scripts(vec![(id, true)]);
+            }
+            Some(false) => {
+                self.script_confirm = None;
+                self.status = format!("'{desc}' not enabled.");
+            }
+            None => {}
         }
     }
 
@@ -1421,6 +1508,7 @@ impl eframe::App for App {
 
         self.approval_window(&ctx);
         self.hotkey_window(&ctx);
+        self.script_confirm_window(&ctx);
         let locked = crate::guard::locked();
         egui::Panel::top("top").show(ui, |ui| {
             if locked {
