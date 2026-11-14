@@ -10,6 +10,7 @@
 
 pub mod asm;
 pub mod check;
+pub mod live;
 pub mod lua;
 pub mod offline;
 pub mod pe;

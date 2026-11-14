@@ -237,6 +237,60 @@ pub fn regions(pid: i32, h: &OsHandle) -> Result<Vec<Region>> {
     Ok(out)
 }
 
+/// Allocate RWX memory in the game, within ±2 GB of `near` if given.
+pub fn alloc_near(pid: i32, h: &OsHandle, size: u64, near: Option<u64>) -> Result<u64> {
+    if !h.0.valid() {
+        bail!("pid {pid} is not open");
+    }
+    let try_at = |addr: u64| -> Option<u64> {
+        let p = unsafe { VirtualAllocEx(h.0.0, addr as *const c_void, size as usize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) };
+        (!p.is_null()).then_some(p as u64)
+    };
+    let Some(near) = near else {
+        return try_at(0).ok_or_else(|| anyhow::anyhow!("VirtualAllocEx failed: {}", io::Error::last_os_error()));
+    };
+    const LIMIT: u64 = 0x7FF0_0000;
+    const GRAN: u64 = 0x10000;
+    let lo = near.saturating_sub(LIMIT).max(GRAN);
+    let hi = near + LIMIT;
+    // Free blocks in range, closest to `near` first.
+    let mut cands = Vec::new();
+    let mut addr = lo;
+    while addr < hi {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+        if unsafe { VirtualQueryEx(h.0.0, addr as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let s = mbi.BaseAddress as u64;
+        let e = s + mbi.RegionSize as u64;
+        if mbi.State == MEM_FREE {
+            let s2 = (s + GRAN - 1) & !(GRAN - 1);
+            if e >= s2 + size {
+                let max = (e - size) & !(GRAN - 1);
+                cands.push((near & !(GRAN - 1)).clamp(s2, max.max(s2)));
+            }
+        }
+        if e <= addr {
+            break;
+        }
+        addr = e;
+    }
+    cands.sort_by_key(|a| a.abs_diff(near));
+    for a in cands.into_iter().take(32) {
+        if let Some(p) = try_at(a) {
+            return Ok(p);
+        }
+    }
+    bail!("no free memory within 2 GB of {near:#X}")
+}
+
+pub fn free(_pid: i32, h: &OsHandle, addr: u64, _size: u64) -> Result<()> {
+    if unsafe { VirtualFreeEx(h.0.0, addr as *mut c_void, 0, MEM_RELEASE) } == 0 {
+        bail!("VirtualFreeEx: {}", io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Loaded modules (file name, base), sorted by name.
 pub fn modules(pid: i32, _h: &OsHandle) -> Vec<(String, u64)> {
     let mut v: Vec<(String, u64)> = module_list(pid).unwrap_or_default().into_iter().map(|m| (m.name, m.base)).collect();

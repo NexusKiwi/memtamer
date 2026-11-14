@@ -477,3 +477,73 @@ mod aa_symbols {
         assert_eq!(split_module("Other.Foo", &stems), None);
     }
 }
+
+mod aa_lua_exec {
+    use crate::aa::lua::{self, Host};
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct H {
+        syms: HashMap<String, u64>,
+        mem: HashMap<u64, u8>,
+        active: HashMap<u32, bool>,
+        toggles: Vec<(u32, bool)>,
+    }
+    impl Host for H {
+        fn address(&mut self, s: &str) -> Option<u64> {
+            self.syms.get(s).copied()
+        }
+        fn read(&mut self, a: u64, n: usize) -> Result<Vec<u8>, String> {
+            Ok((0..n as u64).map(|i| *self.mem.get(&(a + i)).unwrap_or(&0)).collect())
+        }
+        fn write(&mut self, a: u64, b: &[u8]) -> Result<(), String> {
+            for (i, x) in b.iter().enumerate() {
+                self.mem.insert(a + i as u64, *x);
+            }
+            Ok(())
+        }
+        fn record_exists(&self, id: u32) -> bool {
+            self.active.contains_key(&id)
+        }
+        fn record_by_description(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn record_active(&self, id: u32) -> bool {
+            self.active.get(&id).copied().unwrap_or(false)
+        }
+        fn set_record_active(&mut self, id: u32, on: bool) {
+            self.toggles.push((id, on));
+        }
+        fn print(&mut self, _: &str) {}
+    }
+
+    fn run(src: &str, h: &mut H) -> Result<(), String> {
+        lua::exec(&lua::parse(src)?, h)
+    }
+
+    #[test]
+    fn abiotic_patterns() {
+        let mut h = H::default();
+        // Fly Mode enable without "Activate This": refuses.
+        let fly_on = r#"if syntaxcheck then return end if getAddressSafe("fly") == nil then error("") end writeByte("fly",1)"#;
+        assert!(run(fly_on, &mut h).is_err());
+        h.syms.insert("fly".into(), 0x1000);
+        run(fly_on, &mut h).unwrap();
+        assert_eq!(h.mem[&0x1000], 1);
+        // Fly Mode disable: switches No Clip (325) off if active, writes 2.
+        h.active.insert(325, true);
+        let fly_off = r#"if syntaxcheck then return end local nc = getAddressList().getMemoryRecordByID(325) if (nc ~= nil) and nc.Active then nc.Active = false end if getAddressSafe("fly") ~= nil then writeByte("fly",2) end"#;
+        run(fly_off, &mut h).unwrap();
+        assert_eq!(h.toggles, vec![(325, false)]);
+        assert_eq!(h.mem[&0x1000], 2);
+        // No Clip enable needs Fly Mode (327) active.
+        let nc_on = r#"if syntaxcheck then return end local fm = getAddressList().getMemoryRecordByID(327) if (fm == nil) or (not fm.Active) then error("") end"#;
+        assert!(run(nc_on, &mut h).is_err());
+        h.active.insert(327, true);
+        run(nc_on, &mut h).unwrap();
+        // Typed writes/reads.
+        h.syms.insert("f".into(), 0x2000);
+        run(r#"writeFloat("f", 1.5) writeInteger(0x3000, readInteger("f") + 0)"#, &mut h).unwrap();
+        assert_eq!(h.read(0x2000, 4).unwrap(), 1.5f32.to_le_bytes());
+    }
+}

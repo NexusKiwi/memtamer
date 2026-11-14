@@ -108,6 +108,15 @@ pub fn exe_path(pid: i32) -> Option<String> {
     regions(pid, &OsHandle).ok()?.into_iter().find(|r| r.path.ends_with(&exe)).map(|r| r.path)
 }
 
+/// Allocate RWX memory in the game, within ±2 GB of `near` (for code caves).
+pub fn alloc_near(pid: i32, h: &OsHandle, size: u64, near: Option<u64>) -> Result<u64> {
+    inject::alloc_near(pid, &regions(pid, h)?, size, near)
+}
+
+pub fn free(pid: i32, h: &OsHandle, addr: u64, size: u64) -> Result<()> {
+    inject::free(pid, &regions(pid, h)?, addr, size)
+}
+
 // ------------------------------------------------------------------ processes
 
 pub fn processes() -> Vec<ProcInfo> {
@@ -276,6 +285,7 @@ pub fn notify(summary: String, body: String) {
 
 // ------------------------------------------------------------------ hotkeys
 
+mod inject;
 mod portal;
 pub use portal::hotkey_thread;
 

@@ -474,3 +474,309 @@ pub fn uses(stmts: &[Stmt]) -> Uses {
     block(stmts, &mut u);
     u
 }
+
+// ------------------------------------------------------------------ interpreter
+
+/// Lua values the subset needs. Records are table entries by CE ID.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Val {
+    Nil,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    AddressList,
+    Record(u32),
+}
+
+impl Val {
+    fn truthy(&self) -> bool {
+        !matches!(self, Val::Nil | Val::Bool(false))
+    }
+}
+
+/// Numeric memory types for read*/write* functions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NumKind {
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+impl NumKind {
+    pub fn size(self) -> usize {
+        match self {
+            NumKind::I8 => 1,
+            NumKind::I16 => 2,
+            NumKind::I32 | NumKind::F32 => 4,
+            NumKind::I64 | NumKind::F64 => 8,
+        }
+    }
+    pub fn encode(self, v: f64) -> Vec<u8> {
+        match self {
+            NumKind::F32 => (v as f32).to_le_bytes().to_vec(),
+            NumKind::F64 => v.to_le_bytes().to_vec(),
+            k => (v as i64).to_le_bytes()[..k.size()].to_vec(),
+        }
+    }
+    pub fn decode(self, b: &[u8]) -> f64 {
+        match self {
+            NumKind::I8 => b[0] as f64,
+            NumKind::I16 => u16::from_le_bytes(b[..2].try_into().unwrap()) as f64,
+            NumKind::I32 => i32::from_le_bytes(b[..4].try_into().unwrap()) as f64,
+            NumKind::I64 => i64::from_le_bytes(b[..8].try_into().unwrap()) as f64,
+            NumKind::F32 => f32::from_le_bytes(b[..4].try_into().unwrap()) as f64,
+            NumKind::F64 => f64::from_le_bytes(b[..8].try_into().unwrap()),
+        }
+    }
+}
+
+/// What the script can touch: memory by symbol/address, and table entries.
+pub trait Host {
+    /// Resolve a symbol name or address expression.
+    fn address(&mut self, s: &str) -> Option<u64>;
+    fn read(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, String>;
+    fn write(&mut self, addr: u64, bytes: &[u8]) -> Result<(), String>;
+    fn record_exists(&self, id: u32) -> bool;
+    fn record_by_description(&self, d: &str) -> Option<u32>;
+    fn record_active(&self, id: u32) -> bool;
+    /// Ask for another entry to be (de)activated after this script finishes.
+    fn set_record_active(&mut self, id: u32, on: bool);
+    fn print(&mut self, msg: &str);
+}
+
+enum Flow {
+    Normal,
+    Return,
+}
+
+struct Interp<'h> {
+    host: &'h mut dyn Host,
+    vars: std::collections::HashMap<String, Val>,
+}
+
+fn kind_of(name: &str) -> Option<(bool, NumKind)> {
+    let (write, rest) = if let Some(r) = name.strip_prefix("write") { (true, r) } else { (false, name.strip_prefix("read")?) };
+    let k = match rest {
+        "Byte" => NumKind::I8,
+        "SmallInteger" => NumKind::I16,
+        "Integer" => NumKind::I32,
+        "Qword" | "Pointer" => NumKind::I64,
+        "Float" => NumKind::F32,
+        "Double" => NumKind::F64,
+        _ => return None,
+    };
+    Some((write, k))
+}
+
+impl Interp<'_> {
+    fn addr(&mut self, v: &Val) -> Result<u64, String> {
+        match v {
+            Val::Num(n) => Ok(*n as u64),
+            Val::Str(s) => self.host.address(s).ok_or_else(|| format!("unknown symbol '{s}'")),
+            _ => Err(format!("expected an address, got {v:?}")),
+        }
+    }
+
+    fn call(&mut self, name: &str, args: Vec<Val>) -> Result<Val, String> {
+        if let Some((write, k)) = kind_of(name) {
+            let a = self.addr(args.first().unwrap_or(&Val::Nil))?;
+            if write {
+                let Some(Val::Num(v)) = args.get(1) else { return Err(format!("{name}: missing value")) };
+                self.host.write(a, &k.encode(*v))?;
+                return Ok(Val::Bool(true));
+            }
+            let b = self.host.read(a, k.size())?;
+            return Ok(Val::Num(k.decode(&b)));
+        }
+        match name {
+            "writeBytes" => {
+                let a = self.addr(args.first().unwrap_or(&Val::Nil))?;
+                let bytes: Vec<u8> = args[1..].iter().map(|v| if let Val::Num(n) = v { Ok(*n as u8) } else { Err("writeBytes: bytes must be numbers".to_string()) }).collect::<Result<_, _>>()?;
+                self.host.write(a, &bytes)?;
+                Ok(Val::Bool(true))
+            }
+            "getAddress" | "getAddressSafe" => {
+                let r = match args.first() {
+                    Some(Val::Str(s)) => self.host.address(s),
+                    Some(Val::Num(n)) => Some(*n as u64),
+                    _ => None,
+                };
+                match r {
+                    Some(a) => Ok(Val::Num(a as f64)),
+                    None if name == "getAddressSafe" => Ok(Val::Nil),
+                    None => Err(format!("getAddress: unknown symbol {:?}", args.first())),
+                }
+            }
+            "error" => Err(match args.first() {
+                Some(Val::Str(s)) if !s.is_empty() => s.clone(),
+                _ => "the script refused to run (a required entry isn't active?)".into(),
+            }),
+            "print" | "showMessage" => {
+                let msg = args.iter().map(|a| match a { Val::Str(s) => s.clone(), v => format!("{v:?}") }).collect::<Vec<_>>().join(" ");
+                self.host.print(&msg);
+                Ok(Val::Nil)
+            }
+            "getAddressList" => Ok(Val::AddressList),
+            _ => Err(format!("Lua function {name} isn't supported")),
+        }
+    }
+
+    fn method(&mut self, obj: Val, m: &str, args: Vec<Val>) -> Result<Val, String> {
+        match (obj, m) {
+            (Val::AddressList, "getMemoryRecordByID") => match args.first() {
+                Some(Val::Num(n)) if self.host.record_exists(*n as u32) => Ok(Val::Record(*n as u32)),
+                _ => Ok(Val::Nil),
+            },
+            (Val::AddressList, "getMemoryRecordByDescription") => match args.first() {
+                Some(Val::Str(d)) => Ok(self.host.record_by_description(d).map(Val::Record).unwrap_or(Val::Nil)),
+                _ => Ok(Val::Nil),
+            },
+            (o, m) => Err(format!("can't call {m} on {o:?}")),
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) -> Result<Val, String> {
+        Ok(match e {
+            Expr::Nil => Val::Nil,
+            Expr::Bool(b) => Val::Bool(*b),
+            Expr::Num(n) => Val::Num(*n),
+            Expr::Str(s) => Val::Str(s.clone()),
+            Expr::Name(n) => match n.as_str() {
+                "syntaxcheck" => Val::Bool(false),
+                _ => self.vars.get(n).cloned().unwrap_or(Val::Nil),
+            },
+            Expr::Field(o, f) => match (self.expr(o)?, f.as_str()) {
+                (Val::Record(id), "Active") => Val::Bool(self.host.record_active(id)),
+                (Val::Record(id), "ID") => Val::Num(id as f64),
+                (v, f) => return Err(format!("can't read field {f} of {v:?}")),
+            },
+            Expr::Index(..) => return Err("Lua indexing isn't supported".into()),
+            Expr::Call(f, args) => {
+                let args = args.iter().map(|a| self.expr(a)).collect::<Result<Vec<_>, _>>()?;
+                match &**f {
+                    Expr::Name(n) => self.call(n, args)?,
+                    // obj.method(args) — CE tables use '.' and ':' interchangeably here
+                    Expr::Field(o, m) => {
+                        let o = self.expr(o)?;
+                        self.method(o, m, args)?
+                    }
+                    _ => return Err("unsupported call".into()),
+                }
+            }
+            Expr::Method(o, m, args) => {
+                let o = self.expr(o)?;
+                let args = args.iter().map(|a| self.expr(a)).collect::<Result<Vec<_>, _>>()?;
+                self.method(o, m, args)?
+            }
+            Expr::Un(op, a) => {
+                let v = self.expr(a)?;
+                match (*op, v) {
+                    ("not", v) => Val::Bool(!v.truthy()),
+                    ("-", Val::Num(n)) => Val::Num(-n),
+                    ("#", Val::Str(s)) => Val::Num(s.len() as f64),
+                    (op, v) => return Err(format!("can't apply {op} to {v:?}")),
+                }
+            }
+            Expr::Bin(op, a, b) => {
+                if *op == "and" {
+                    let l = self.expr(a)?;
+                    return if l.truthy() { self.expr(b) } else { Ok(l) };
+                }
+                if *op == "or" {
+                    let l = self.expr(a)?;
+                    return if l.truthy() { Ok(l) } else { self.expr(b) };
+                }
+                let (l, r) = (self.expr(a)?, self.expr(b)?);
+                match (*op, &l, &r) {
+                    ("==", ..) => Val::Bool(l == r),
+                    ("~=", ..) => Val::Bool(l != r),
+                    ("..", ..) => {
+                        let s = |v: &Val| match v { Val::Str(s) => s.clone(), Val::Num(n) => format!("{n}"), v => format!("{v:?}") };
+                        Val::Str(s(&l) + &s(&r))
+                    }
+                    (op, Val::Num(x), Val::Num(y)) => match op {
+                        "<" => Val::Bool(x < y),
+                        ">" => Val::Bool(x > y),
+                        "<=" => Val::Bool(x <= y),
+                        ">=" => Val::Bool(x >= y),
+                        "+" => Val::Num(x + y),
+                        "-" => Val::Num(x - y),
+                        "*" => Val::Num(x * y),
+                        "/" => Val::Num(x / y),
+                        "%" => Val::Num(x.rem_euclid(*y)),
+                        "^" => Val::Num(x.powf(*y)),
+                        _ => return Err(format!("unsupported operator {op}")),
+                    },
+                    (op, l, r) => return Err(format!("can't apply {op} to {l:?} and {r:?}")),
+                }
+            }
+        })
+    }
+
+    fn block(&mut self, b: &[Stmt]) -> Result<Flow, String> {
+        for s in b {
+            match s {
+                Stmt::Local(names, vals) => {
+                    let vs = vals.iter().map(|v| self.expr(v)).collect::<Result<Vec<_>, _>>()?;
+                    for (i, n) in names.iter().enumerate() {
+                        self.vars.insert(n.clone(), vs.get(i).cloned().unwrap_or(Val::Nil));
+                    }
+                }
+                Stmt::Assign(targets, vals) => {
+                    let vs = vals.iter().map(|v| self.expr(v)).collect::<Result<Vec<_>, _>>()?;
+                    for (i, t) in targets.iter().enumerate() {
+                        let v = vs.get(i).cloned().unwrap_or(Val::Nil);
+                        match t {
+                            Expr::Name(n) => {
+                                self.vars.insert(n.clone(), v);
+                            }
+                            Expr::Field(o, f) if f == "Active" => {
+                                let Val::Record(id) = self.expr(o)? else { return Err("Active on a non-entry".into()) };
+                                self.host.set_record_active(id, v.truthy());
+                            }
+                            _ => return Err("unsupported assignment".into()),
+                        }
+                    }
+                }
+                Stmt::Call(e) => {
+                    self.expr(e)?;
+                }
+                Stmt::If(arms, els) => {
+                    let mut taken = false;
+                    for (c, body) in arms {
+                        if self.expr(c)?.truthy() {
+                            taken = true;
+                            if let Flow::Return = self.block(body)? {
+                                return Ok(Flow::Return);
+                            }
+                            break;
+                        }
+                    }
+                    if !taken {
+                        if let Some(body) = els {
+                            if let Flow::Return = self.block(body)? {
+                                return Ok(Flow::Return);
+                            }
+                        }
+                    }
+                }
+                Stmt::Return(_) => return Ok(Flow::Return),
+                Stmt::Do(body) => {
+                    if let Flow::Return = self.block(body)? {
+                        return Ok(Flow::Return);
+                    }
+                }
+            }
+        }
+        Ok(Flow::Normal)
+    }
+}
+
+/// Run a parsed Lua block. `error(...)` comes back as Err (the script refuses).
+pub fn exec(stmts: &[Stmt], host: &mut dyn Host) -> Result<(), String> {
+    let mut it = Interp { host, vars: Default::default() };
+    it.block(stmts).map(|_| ())
+}

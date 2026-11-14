@@ -68,6 +68,69 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("--aa-run") {
+        // Dev: enable named scripts of a table in a live process, then disable them.
+        // usage: --aa-run <pid> <table.CT> <seconds per step> "Script A" "Script B" ...
+        guard::refresh();
+        let pid: i32 = args[2].parse().expect("pid");
+        let entries = ct::load(std::path::Path::new(&args[3])).expect("table");
+        let secs: u64 = args[4].parse().expect("seconds");
+        let names = &args[5..];
+        let p = mem::Process::open(pid).expect("open");
+        let mut rt = aa::live::Runtime::default();
+        let mut active: std::collections::HashSet<u32> = Default::default();
+        let records = |active: &std::collections::HashSet<u32>| aa::live::Records {
+            by_id: entries.iter().filter_map(|e| Some((e.id?, (e.desc.clone(), active.contains(&e.id?))))).collect(),
+        };
+        let find = |n: &str| entries.iter().find(|e| e.desc == n).expect("no such script");
+        for n in names {
+            let e = find(n);
+            let t = std::time::Instant::now();
+            match rt.enable(&p, e.id.unwrap() as u64, e.script.as_deref().unwrap_or(""), &records(&active)) {
+                Ok(fx) => {
+                    active.insert(e.id.unwrap());
+                    println!("[{:.1?}] enabled '{n}' ({fx:?})", t.elapsed());
+                }
+                Err(err) => println!("enable '{n}' FAILED: {err}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+        }
+        for n in names.iter().rev() {
+            let e = find(n);
+            match rt.disable(&p, e.id.unwrap() as u64, &records(&active)) {
+                Ok(_) => println!("disabled '{n}'"),
+                Err(err) => println!("disable '{n}' FAILED: {err}"),
+            }
+            active.remove(&e.id.unwrap());
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3)); // let deferred frees run
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--selftest-alloc") {
+        guard::refresh();
+        let pid: i32 = args.get(2).and_then(|p| p.parse().ok()).expect("usage: --selftest-alloc <pid>");
+        let p = mem::Process::open(pid).expect("open");
+        let near = p.regions().unwrap().iter().find(|r| r.executable).map(|r| r.start);
+        for round in 0..3 {
+            let t = std::time::Instant::now();
+            let a = match p.alloc_near(0x1000, near) {
+                Ok(a) => a,
+                Err(e) => return Ok(println!("alloc failed: {e}")),
+            };
+            let took = t.elapsed();
+            let data = [0xDE, 0xAD, 0xBE, 0xEF, round as u8];
+            p.write(a, &data).expect("write");
+            let mut back = [0u8; 5];
+            p.read(a, &mut back).expect("read");
+            let mapped = p.regions().unwrap().iter().any(|r| r.start <= a && a < r.end && r.executable && r.writable);
+            println!("round {round}: alloc at {a:X} ({:+} MiB from code) in {took:?}; write/read {}; rwx mapping {}", (a as i64 - near.unwrap_or(0) as i64) >> 20, back == data, mapped);
+            p.free(a, 0x1000).expect("free");
+            let gone = !p.regions().unwrap().iter().any(|r| r.start <= a && a < r.end);
+            println!("         freed: {gone}; process alive: {}", p.alive());
+        }
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--selftest") {
         selftest(args.get(2).and_then(|p| p.parse().ok()));
         return Ok(());

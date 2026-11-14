@@ -82,6 +82,8 @@ enum EntryKind {
     Value { ty: ValueType, address: String, offsets: Vec<String> },
     Group,
     Note(String),
+    /// Auto Assembler script; `Entry::frozen` is its active checkbox.
+    Script { src: String },
 }
 
 struct Entry {
@@ -97,6 +99,8 @@ struct Entry {
     hotkeys: Vec<Hotkey>,
     /// Name-based Unreal path (with selectors like [ItemDataTable.RowName=X]).
     ue_path: Option<String>,
+    /// Cheat Engine's entry ID (scripts refer to entries by it).
+    ct_id: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -224,6 +228,8 @@ pub struct App {
     manual_addr: String,
     manual_ty: ValueType,
     freeze: Arc<Mutex<FreezeState>>,
+    /// Auto Assembler scripts running in the attached game.
+    scripts: crate::aa::live::Runtime,
     table_path: Option<PathBuf>,
     game_title: String,
 
@@ -290,6 +296,7 @@ impl App {
             launch_pick: None,
             waiting_for: None,
             proc: None,
+            scripts: Default::default(),
             proc_label: String::new(),
             last_ac_check: Instant::now(),
             status: format!("Pick a running game or launch one. Log: {}", crate::log::path().display()),
@@ -378,6 +385,14 @@ impl App {
     }
 
     fn detach(&mut self) {
+        // Take enabled scripts out of a still-running game before letting go.
+        if let Some(p) = self.proc.clone() {
+            if p.alive() && !self.scripts.active_ids().is_empty() {
+                let rec = self.records();
+                self.scripts.disable_all(&p, &rec);
+            }
+        }
+        self.scripts = Default::default();
         self.proc = None;
         self.proc_label.clear();
         self.results = None;
@@ -389,8 +404,63 @@ impl App {
         }
     }
 
+    /// Table entries by CE ID, as script Lua sees them.
+    fn records(&self) -> crate::aa::live::Records {
+        crate::aa::live::Records { by_id: self.entries.iter().filter_map(|e| Some((e.ct_id?, (e.desc.clone(), e.frozen)))).collect() }
+    }
+
+    /// Enable/disable scripts; follows requests from script Lua to toggle
+    /// other entries (e.g. "No Clip" switching itself off with Fly Mode).
+    fn toggle_scripts(&mut self, mut queue: Vec<(u64, bool)>) {
+        let Some(proc) = self.proc.clone() else {
+            self.status = "Attach to the game first.".into();
+            return;
+        };
+        let mut steps = 0;
+        while !queue.is_empty() && steps < 32 {
+            steps += 1;
+            let (id, on) = queue.remove(0);
+            let Some(i) = self.entries.iter().position(|e| e.id == id) else { continue };
+            let EntryKind::Script { src } = &self.entries[i].kind else {
+                // A value entry: Lua toggled its freeze checkbox; treat as freeze off/on is out of scope.
+                continue;
+            };
+            if self.entries[i].frozen == on {
+                continue;
+            }
+            let src = src.clone();
+            let desc = self.entries[i].desc.clone();
+            let rec = self.records();
+            let t = Instant::now();
+            let r = if on { self.scripts.enable(&proc, id, &src, &rec) } else { self.scripts.disable(&proc, id, &rec) };
+            match r {
+                Ok(fx) => {
+                    self.entries[i].frozen = on;
+                    crate::log!("script '{desc}' {} in {:.1?}", if on { "ON" } else { "OFF" }, t.elapsed());
+                    self.status = format!("'{desc}' {}.", if on { "enabled" } else { "disabled" });
+                    for m in fx.messages {
+                        crate::log!("script '{desc}' says: {m}");
+                    }
+                    for (ct, on2) in fx.set_active {
+                        if let Some(e) = self.entries.iter().find(|e| e.ct_id == Some(ct)) {
+                            queue.push((e.id, on2));
+                        }
+                    }
+                }
+                Err(err) => {
+                    crate::log!("script '{desc}' {} FAILED: {err}", if on { "enable" } else { "disable" });
+                    self.status = format!("'{desc}' couldn't be {}: {err}", if on { "enabled" } else { "disabled" });
+                    // A failed disable still removed the script's patches where possible.
+                    if !on {
+                        self.entries[i].frozen = false;
+                    }
+                }
+            }
+        }
+    }
+
     fn add_entry(&mut self, desc: String, depth: usize, kind: EntryKind) {
-        self.entries.push(Entry { id: self.next_id, desc, depth, kind, frozen: false, edit: None, renaming: None, raw: None, hotkeys: Vec::new(), ue_path: None });
+        self.entries.push(Entry { id: self.next_id, desc, depth, kind, frozen: false, edit: None, renaming: None, raw: None, hotkeys: Vec::new(), ue_path: None, ct_id: None });
         self.next_id += 1;
     }
 
@@ -409,8 +479,8 @@ impl App {
                         }
                         Kind::Group => EntryKind::Group,
                         Kind::Script => {
-                            skipped += 1;
-                            EntryKind::Note("Auto Assembler script — not supported yet".into())
+                            ok += 1;
+                            EntryKind::Script { src: e.script.clone().unwrap_or_default() }
                         }
                         Kind::Unsupported(t) => {
                             skipped += 1;
@@ -421,6 +491,7 @@ impl App {
                     let last = self.entries.last_mut().unwrap();
                     last.raw = raw;
                     last.ue_path = ue_path;
+                    last.ct_id = e.id;
                     if !hks.is_empty() && matches!(last.kind, EntryKind::Value { .. }) {
                         last.hotkeys = hks;
                         self.hk_dirty_since = Some(Instant::now());
@@ -824,7 +895,7 @@ impl App {
                     (_, Some(r)) => ct::SaveKind::Raw(r),
                     (EntryKind::Value { ty, address, offsets }, _) => ct::SaveKind::Value { ty: *ty, address, offsets },
                     (EntryKind::Group, _) => ct::SaveKind::Group,
-                    (EntryKind::Note(_), None) => return None,
+                    (EntryKind::Note(_), None) | (EntryKind::Script { .. }, None) => return None,
                 };
                 Some(ct::SaveEntry {
                     desc: &e.desc,
@@ -1099,6 +1170,7 @@ impl App {
         let mut hk_open: Option<u64> = None;
         let mut freeze_changes: Vec<(u64, Option<FreezeTarget>)> = Vec::new();
         let mut status = None;
+        let mut script_toggles: Vec<(u64, bool)> = Vec::new();
 
         egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("entries").striped(true).num_columns(6).min_col_width(20.0).show(ui, |ui| {
@@ -1123,6 +1195,19 @@ impl App {
                             ui.label("");
                             ui.label(RichText::new(format!("{indent}{}", e.desc)).color(Color32::GRAY));
                             ui.weak(n);
+                            ui.end_row();
+                            continue;
+                        }
+                        EntryKind::Script { .. } => {
+                            let mut on = e.frozen;
+                            if ui.add_enabled(proc.is_some(), egui::Checkbox::without_text(&mut on)).on_disabled_hover_text("Attach to the game first").changed() {
+                                script_toggles.push((e.id, on));
+                            }
+                            rename_cell(ui, &mut e.desc, &mut e.renaming, &indent, false);
+                            ui.monospace("<script>");
+                            ui.label("Auto Assembler");
+                            ui.label(if e.frozen { RichText::new("active").color(Color32::LIGHT_GREEN) } else { RichText::new("off").weak() });
+                            ui.label("");
                             ui.end_row();
                             continue;
                         }
@@ -1257,6 +1342,9 @@ impl App {
             });
         });
 
+        if !script_toggles.is_empty() {
+            self.toggle_scripts(script_toggles);
+        }
         let mut f = self.freeze.lock().unwrap();
         for (id, t) in freeze_changes {
             match t {
@@ -1664,6 +1752,7 @@ impl App {
                         }
                         EntryKind::Group => format!("{}[{}]", "  ".repeat(e.depth), e.desc),
                         EntryKind::Note(n) => format!("{}{} — {n}", "  ".repeat(e.depth), e.desc),
+                        EntryKind::Script { .. } => format!("{}{} — script, {}", "  ".repeat(e.depth), e.desc, if e.frozen { "active" } else { "off" }),
                     })
                     .collect();
                 Ok(if lines.is_empty() { "Table is empty.".into() } else { lines.join("\n") })

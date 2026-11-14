@@ -71,6 +71,38 @@ impl Process {
         Ok(p)
     }
 
+    /// RWX memory in the game for code caves, near `near` (±2 GB) if given.
+    pub fn alloc_near(&self, size: u64, near: Option<u64>) -> Result<u64> {
+        if crate::guard::locked() {
+            bail!("anti-cheat lockdown: {}", crate::guard::reason());
+        }
+        let a = platform::alloc_near(self.pid, &self.os, size, near)?;
+        crate::log!("alloc {size:#x} bytes in pid {} at {a:X} (near {near:X?})", self.pid);
+        Ok(a)
+    }
+
+    pub fn free(&self, addr: u64, size: u64) -> Result<()> {
+        platform::free(self.pid, &self.os, addr, size)
+    }
+
+    /// (start, end, file path) of a loaded module by file name, from the memory map.
+    pub fn module_range(&self, name: &str) -> Option<(u64, u64, String)> {
+        let mut out: Option<(u64, u64, String)> = None;
+        for r in self.regions().ok()? {
+            let file = r.path.rsplit(['/', '\\']).next().unwrap_or("");
+            if !r.path.is_empty() && file.eq_ignore_ascii_case(name) {
+                match &mut out {
+                    Some((s, e, _)) => {
+                        *s = (*s).min(r.start);
+                        *e = (*e).max(r.end);
+                    }
+                    None => out = Some((r.start, r.end, r.path.clone())),
+                }
+            }
+        }
+        out
+    }
+
     pub fn alive(&self) -> bool {
         platform::alive(self.pid, &self.os)
     }
