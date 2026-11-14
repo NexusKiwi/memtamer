@@ -62,7 +62,7 @@ fn main() -> eframe::Result {
             return Ok(());
         };
         match (ct::load(std::path::Path::new(table)), aa::pe::load(std::path::Path::new(module))) {
-            (Ok(entries), Ok(img)) => println!("{}", aa::offline::run(&entries, img)),
+            (Ok(entries), Ok(img)) => println!("{}", aa::offline::run(&entries, img, std::path::Path::new(module))),
             (Err(e), _) => eprintln!("{table}: {e}"),
             (_, Err(e)) => eprintln!("{module}: {e}"),
         }

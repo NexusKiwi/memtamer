@@ -15,15 +15,44 @@ use std::collections::HashMap;
 
 pub struct FileEnv {
     pub img: Image,
+    path: std::path::PathBuf,
+    /// Debug symbols, loaded the first time a script needs one.
+    syms: std::cell::OnceCell<Result<super::symbols::Symbols, String>>,
     pub symbols: HashMap<String, u64>,
     allocs: Vec<(u64, Vec<u8>)>,
     next: u64,
 }
 
 impl FileEnv {
-    pub fn new(img: Image) -> Self {
+    pub fn new(img: Image, path: &std::path::Path) -> Self {
         let next = (img.base + img.mem.len() as u64 + 0xFFFF) & !0xFFFF;
-        FileEnv { img, symbols: HashMap::new(), allocs: Vec::new(), next }
+        FileEnv { path: path.to_path_buf(), syms: std::cell::OnceCell::new(), img, symbols: HashMap::new(), allocs: Vec::new(), next }
+    }
+
+    fn syms(&self) -> Result<&super::symbols::Symbols, String> {
+        self.syms
+            .get_or_init(|| {
+                let t = std::time::Instant::now();
+                let r = super::symbols::load(&self.path, &self.img);
+                match &r {
+                    Ok(s) => eprintln!("      debug symbols: {} names loaded in {:.1?}", s.len(), t.elapsed()),
+                    Err(e) => eprintln!("      debug symbols unavailable: {e}"),
+                }
+                r
+            })
+            .as_ref()
+            .map_err(|e| e.clone())
+    }
+
+    /// `Module.Class::Fn` (or bare `Class::Fn`) → address via the PDB.
+    fn debug_symbol(&self, name: &str) -> Option<u64> {
+        let stem = self.img.name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&self.img.name);
+        let sym = match super::symbols::split_module(name, &[stem]) {
+            Some((_, s)) => s,
+            None if name.contains("::") => name.to_string(),
+            None => return None,
+        };
+        self.syms().ok()?.lookup(&sym).map(|r| self.img.base + r as u64)
     }
 
     fn in_image(&self, a: u64, len: usize) -> Option<usize> {
@@ -81,7 +110,10 @@ impl Env for FileEnv {
         if let Some(v) = self.symbols.get(&k) {
             return Some(*v);
         }
-        (k == self.img.name.to_ascii_lowercase()).then_some(self.img.base)
+        if k == self.img.name.to_ascii_lowercase() {
+            return Some(self.img.base);
+        }
+        self.debug_symbol(name)
     }
     fn aob_scan_module(&self, module: &str, pat: &[Option<u8>]) -> Result<u64, String> {
         if !module.eq_ignore_ascii_case(&self.img.name) {
@@ -98,9 +130,10 @@ impl Env for FileEnv {
         pe::find(&self.img.mem[s..e.max(s)], pat, 1).first().map(|&o| start + o as u64).ok_or_else(|| "pattern not found in region".into())
     }
     fn aob_scan_function(&self, func: &str, pat: &[Option<u8>]) -> Result<u64, String> {
-        // No debug symbols yet: scan the whole module instead of just the function.
-        eprintln!("      note: no PDB support yet; scanning all of {} for {func}'s pattern", self.img.name);
-        self.scan(pat, "aobscanfunction")
+        let start = self.debug_symbol(func).ok_or_else(|| format!("function {func} not found in the debug symbols"))?;
+        let rva = (start - self.img.base) as u32;
+        let end = self.img.base + self.syms()?.function_end(rva) as u64;
+        self.aob_scan_region(start, end, pat).map_err(|_| format!("pattern not found inside {func}"))
     }
     fn alloc(&mut self, size: u64, near: Option<u64>) -> Result<u64, String> {
         let a = self.next;
@@ -141,13 +174,13 @@ fn boundary(bytes: &[u8], ip: u64, bits: u32, n: usize) -> usize {
     len
 }
 
-pub fn run(entries: &[CtEntry], img: Image) -> String {
+pub fn run(entries: &[CtEntry], img: Image, path: &std::path::Path) -> String {
     let mut s = String::new();
     let bits = img.bits;
     let original = img.mem.clone();
     let base = img.base;
     let modname = img.name.clone();
-    let mut env = FileEnv::new(img);
+    let mut env = FileEnv::new(img, path);
     let mut done: Vec<(String, super::Script, Output)> = Vec::new();
     let mut ok_count = 0;
     let mut total = 0;

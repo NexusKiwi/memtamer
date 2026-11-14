@@ -452,3 +452,28 @@ mod aa_asm {
         assert_eq!(asm::eval("10-2*3", &res, &rd).unwrap(), 0x10 - 6);
     }
 }
+
+mod aa_symbols {
+    use crate::aa::symbols::{split_module, undecorate};
+
+    #[test]
+    fn msvc_undecorate() {
+        assert_eq!(undecorate("?FireAmmunition@AFGWeapon@@QEAAXXZ").as_deref(), Some("AFGWeapon::FireAmmunition"));
+        assert_eq!(undecorate("?GetViewPoint@ULocalPlayer@@UEBAXAEAUFMinimalViewInfo@@@Z").as_deref(), Some("ULocalPlayer::GetViewPoint"));
+        assert_eq!(undecorate("?GWorld@@3PEAVUWorld@@EA").as_deref(), Some("GWorld"));
+        assert_eq!(undecorate("memcpy").as_deref(), Some("memcpy"));
+        assert_eq!(undecorate("??0FString@@QEAA@XZ"), None); // constructor
+        assert_eq!(undecorate("?Get@?$TArray@H@@QEAAXXZ"), None); // template scope
+    }
+
+    #[test]
+    fn module_prefix() {
+        let stems = ["FactoryGameSteam-FactoryGame-Win64-Shipping"];
+        assert_eq!(
+            split_module("FactoryGameSteam-FactoryGame-Win64-Shipping.AFGWeapon::FireAmmunition", &stems),
+            Some((0, "AFGWeapon::FireAmmunition".to_string()))
+        );
+        assert_eq!(split_module("factorygamesteam-factorygame-win64-shipping.dll.Foo", &stems), Some((0, "Foo".to_string())));
+        assert_eq!(split_module("Other.Foo", &stems), None);
+    }
+}

@@ -13,6 +13,7 @@ pub mod check;
 pub mod lua;
 pub mod offline;
 pub mod pe;
+pub mod symbols;
 
 use std::collections::HashMap;
 
