@@ -5,6 +5,7 @@
 //! CAP_SYS_PTRACE fixes scopes 1 and 2; scope 3 can't be fixed without a
 //! reboot.
 
+#[cfg(target_os = "linux")]
 use std::fs;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -16,10 +17,12 @@ pub enum Access {
     Disabled,
 }
 
+#[cfg(target_os = "linux")]
 pub fn ptrace_scope() -> u8 {
     fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
 /// True if this process has CAP_SYS_PTRACE (bit 19) in its effective set.
 pub fn has_ptrace_cap() -> bool {
     fs::read_to_string("/proc/self/status")
@@ -28,6 +31,7 @@ pub fn has_ptrace_cap() -> bool {
         .is_some_and(|caps| caps & (1 << 19) != 0)
 }
 
+#[cfg(target_os = "linux")]
 pub fn check() -> Access {
     decide(ptrace_scope(), has_ptrace_cap(), unsafe { libc::geteuid() } == 0)
 }
@@ -54,6 +58,7 @@ pub fn explain(a: &Access) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Run `pkexec setcap cap_sys_ptrace=eip <this exe>`. Capabilities apply on the
 /// next launch, so memtamer must be restarted afterwards.
 pub fn grant() -> Result<String, String> {
@@ -76,6 +81,7 @@ pub fn grant() -> Result<String, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Install a desktop menu entry pointing at this executable.
 pub fn install_desktop_entry() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -88,4 +94,31 @@ pub fn install_desktop_entry() -> Result<String, String> {
     );
     fs::write(&path, entry).map_err(|e| e.to_string())?;
     Ok(format!("Installed {}", path.display()))
+}
+
+// Windows: any process in the user's session can be opened without special
+// setup (elevated games need memtamer elevated too, reported at attach).
+#[cfg(windows)]
+pub fn ptrace_scope() -> u8 {
+    0
+}
+
+#[cfg(windows)]
+pub fn has_ptrace_cap() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn check() -> Access {
+    Access::Ok
+}
+
+#[cfg(windows)]
+pub fn grant() -> Result<String, String> {
+    Err("Not needed on Windows.".into())
+}
+
+#[cfg(windows)]
+pub fn install_desktop_entry() -> Result<String, String> {
+    Err("Not supported on Windows; pin memtamer.exe to Start instead.".into())
 }

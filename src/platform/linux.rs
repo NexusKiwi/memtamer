@@ -147,6 +147,12 @@ pub fn system_signals() -> Vec<String> {
     Vec::new()
 }
 
+/// Extra filter for game discovery; Linux needs none (only Wine processes
+/// have a Windows exe).
+pub fn game_pids() -> Option<std::collections::HashSet<i32>> {
+    None
+}
+
 // ------------------------------------------------------------------ steam
 
 pub fn steam_root() -> PathBuf {

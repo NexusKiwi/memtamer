@@ -14,7 +14,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 static LOCKDOWN: AtomicBool = AtomicBool::new(true); // locked until the first check passes
 static REASON: Mutex<String> = Mutex::new(String::new());
@@ -25,6 +26,7 @@ const SIGS: &[(&str, &str)] = &[
     ("start_protected_game", "Easy Anti-Cheat"),
     ("eac_launcher", "Easy Anti-Cheat"),
     ("beclient", "BattlEye"),
+    ("bedaisy", "BattlEye"),
     ("beservice", "BattlEye"),
     ("battleye", "BattlEye"),
     ("xigncode", "XIGNCODE3"),
@@ -34,6 +36,11 @@ const SIGS: &[(&str, &str)] = &[
     ("anticheatexpert", "ACE"),
     ("vanguard", "Riot Vanguard"),
     ("vgc.exe", "Riot Vanguard"),
+    ("vgk.sys", "Riot Vanguard"),
+    ("service:vgc", "Riot Vanguard"),
+    ("service:vgk", "Riot Vanguard"),
+    ("ace-base", "ACE"),
+    ("anticheat-check-unavailable", "Unknown anti-cheat (memtamer couldn't list drivers/services)"),
     ("faceit", "FACEIT"),
     ("mhyprot", "mhyprot"),
     ("ricochet", "Ricochet"),
@@ -56,6 +63,15 @@ pub fn locked() -> bool {
 
 pub fn reason() -> String {
     REASON.lock().unwrap().clone()
+}
+
+const MODULE_RESCAN: Duration = Duration::from_secs(5);
+
+/// pid -> when its module list was last found clean.
+static CLEAN: Mutex<Option<HashMap<i32, Instant>>> = Mutex::new(None);
+
+fn module_scan_due(pid: i32) -> bool {
+    CLEAN.lock().unwrap().get_or_insert_default().get(&pid).is_none_or(|t| t.elapsed() >= MODULE_RESCAN)
 }
 
 /// Check one target process. Err(reason) means do not touch it.
@@ -97,6 +113,10 @@ pub fn check_system() -> Result<(), String> {
     if procs.is_empty() {
         return Err("can't list processes; refusing to be safe".into());
     }
+    {
+        let live: std::collections::HashSet<i32> = procs.iter().map(|p| p.pid).collect();
+        CLEAN.lock().unwrap().get_or_insert_default().retain(|pid, _| live.contains(pid));
+    }
     for p in procs {
         if let Some(n) = hit(&p.name) {
             return Err(format!("{n} is running (process '{}', pid {})", p.name, p.pid));
@@ -107,11 +127,14 @@ pub fn check_system() -> Result<(), String> {
             }
             // Any Windows game with an anti-cheat module loaded locks everything,
             // not just when we're attached to that particular game.
-            if p.mine {
+            // Module lists are the expensive part, so a process found clean is
+            // only rescanned every MODULE_RESCAN (names/services stay per-second).
+            if p.mine && module_scan_due(p.pid) {
                 if let Ok(paths) = platform::module_paths(p.pid) {
                     if let Some(n) = paths.iter().find_map(|m| hit(m)) {
                         return Err(format!("{n} is loaded in {exe} (pid {})", p.pid));
                     }
+                    CLEAN.lock().unwrap().get_or_insert_default().insert(p.pid, Instant::now());
                 }
             }
         }

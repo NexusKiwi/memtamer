@@ -22,8 +22,9 @@ const NOISE: &[&str] = &[
 
 pub fn running_games() -> Vec<GameProc> {
     let mut out = Vec::new();
+    let candidates = platform::game_pids();
     for p in platform::processes() {
-        if !p.mine {
+        if !p.mine || candidates.as_ref().is_some_and(|c| !c.contains(&p.pid)) {
             continue;
         }
         let Some(exe) = p.exe else { continue };

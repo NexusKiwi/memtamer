@@ -1,3 +1,6 @@
+// Release builds on Windows are GUI apps (no console window).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod agent;
 mod app;
 mod ct;
@@ -39,6 +42,10 @@ fn main() -> eframe::Result {
     if args.get(1).map(String::as_str) == Some("--mcp") {
         // stdio MCP bridge: no memory access, no guard needed, stdout = protocol only.
         agent::run_bridge();
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--selftest") {
+        selftest(args.get(2).and_then(|p| p.parse().ok()));
         return Ok(());
     }
     let cli = args.get(1).is_some_and(|a| a.starts_with("--"));
@@ -383,5 +390,52 @@ fn cli_ue(a: &[String]) {
             }
         }
         _ => println!("unknown command"),
+    }
+}
+
+/// `--selftest [pid]`: exercise the OS layer and time the anti-cheat guard
+/// (for checking a new platform or a friend's machine).
+fn selftest(pid: Option<i32>) {
+    use std::time::Instant;
+    let t = Instant::now();
+    let procs = platform::processes();
+    println!("processes: {} ({} mine) in {:?}", procs.len(), procs.iter().filter(|p| p.mine).count(), t.elapsed());
+    let t = Instant::now();
+    let sig = platform::system_signals();
+    println!("system signals: {} in {:?}", sig.len(), t.elapsed());
+    for _ in 0..3 {
+        let t = Instant::now();
+        let r = guard::check_system();
+        println!("guard check_system: {:?} in {:?}", r, t.elapsed());
+    }
+    for g in games::running_games() {
+        println!("game candidate: pid {} {} app_id={:?}", g.pid, g.exe, g.app_id);
+    }
+    println!("steam root: {}", platform::steam_root().display());
+    println!("config: {}  state: {}  docs: {}", platform::config_dir().display(), platform::state_dir().display(), platform::documents_dir().display());
+    let Some(pid) = pid else { return };
+    println!("check_pid({pid}): {:?}", guard::check_pid(pid));
+    guard::refresh();
+    let p = match mem::Process::open(pid) {
+        Ok(p) => p,
+        Err(e) => return println!("open failed: {e}"),
+    };
+    println!("exe: {:?}  path: {:?}  alive: {}", mem::main_exe_name(pid), platform::exe_path(pid), p.alive());
+    let regions = p.regions().unwrap_or_default();
+    let rw: u64 = regions.iter().filter(|r| r.readable && r.writable).map(|r| r.end - r.start).sum();
+    println!("regions: {} ({} MiB readable+writable)", regions.len(), rw >> 20);
+    let mods = p.modules();
+    println!("modules: {} e.g. {:?}", mods.len(), mods.iter().take(3).collect::<Vec<_>>());
+    if let Some(r) = regions.iter().find(|r| r.readable && r.writable && r.path.is_empty()) {
+        let mut b = [0u8; 16];
+        let ok = p.read(r.start, &mut b).is_ok();
+        println!("read {:#X}: {ok} {:02X?}", r.start, b);
+        // Write the same bytes back: proves write access without changing anything.
+        println!("write-back same bytes: {:?}", p.write(r.start, &b));
+    }
+    if let Some(r) = regions.iter().find(|r| r.readable && r.executable && !r.writable) {
+        let mut b = [0u8; 4];
+        let _ = p.read(r.start, &mut b);
+        println!("write-back to read-only code page {:#X}: {:?}", r.start, p.write(r.start, &b));
     }
 }

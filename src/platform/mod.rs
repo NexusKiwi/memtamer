@@ -7,7 +7,7 @@
 //! Each backend provides:
 //! - memory:   OsHandle, open_handle, inspect_handle, read_mem, write_mem,
 //!             alive, regions, modules, main_exe_name, exe_path
-//! - processes: processes(), module_paths(), process_app_id(),
+//! - processes: processes(), module_paths(), process_app_id(), game_pids(),
 //!             system_signals() (drivers/services for the anti-cheat guard)
 //! - steam:    steam_root(), launch_steam()
 //! - paths:    config_dir(), state_dir(), documents_dir(), runtime_dir()
