@@ -179,11 +179,9 @@ impl UeView {
         self.filter.is_empty() || name.to_lowercase().contains(&self.filter.to_lowercase())
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, proc: Option<&Process>) {
-        let Some(proc) = proc else {
-            ui.label("Attach to an Unreal Engine game first.");
-            return;
-        };
+    /// Start loading for this process if needed and collect a finished load.
+    /// Called by the tab and by agent tools.
+    pub fn poll(&mut self, proc: &Process) {
         if proc.pid != self.pid {
             self.reset(proc.pid);
         }
@@ -200,6 +198,26 @@ impl UeView {
             let p = proc.clone();
             self.loading = Some(std::thread::spawn(move || load(p)));
         }
+    }
+
+    /// Shared handle to the loaded Unreal data, or why it isn't available.
+    pub fn engine(&mut self, proc: &Process) -> Result<UeCtx, String> {
+        self.poll(proc);
+        if let Some(l) = &self.loaded {
+            return Ok(UeCtx { ue: l.ue.clone(), gworld: l.gworld, roots: l.roots.clone() });
+        }
+        if let Some(e) = &self.error {
+            return Err(e.clone());
+        }
+        Err("Unreal data is still loading — try again in a couple of seconds.".into())
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, proc: Option<&Process>) {
+        let Some(proc) = proc else {
+            ui.label("Attach to an Unreal Engine game first.");
+            return;
+        };
+        self.poll(proc);
 
         ui.horizontal(|ui| {
             ui.label("Filter:");
@@ -601,6 +619,351 @@ pub fn headless_test(proc: Process, clicks: &[String]) {
     if let Some(i) = t.iter().position(|(s, _)| s.starts_with(last.as_str())) {
         for (s, r) in t.iter().skip(i).take(25) {
             println!("  y={:6.0} x={:4.0}  {s}", r.min.y, r.min.x);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ path engine
+// Text interface over the object tree, used by agent tools and the CLI.
+// Paths look like "Player character.CharacterInventory.CurrentInventory[7].ChangeableData.CurrentStack".
+
+#[derive(Clone)]
+pub struct UeCtx {
+    ue: Arc<Ue>,
+    gworld: u64,
+    roots: Vec<Root>,
+}
+
+pub enum UNode {
+    Obj { base: u64, st: u64, offs: Vec<u64> },
+    Struct { base: u64, st: u64, offs: Vec<u64> },
+    Array { loc: u64, inner: Prop, offs: Vec<u64> },
+    Leaf { loc: u64, prop: Prop, offs: Vec<u64> },
+}
+
+/// What a write should do: plain bytes, or set/clear bits of a bool bitfield.
+pub struct WritePlan {
+    pub addr: u64,
+    pub bytes: Vec<u8>,
+    pub mask: Option<u8>,
+    pub desc: String,
+}
+
+impl UeCtx {
+    fn c(&self) -> Ctx {
+        Ctx { ue: self.ue.clone(), gworld: self.gworld }
+    }
+
+    pub fn roots_text(&self) -> String {
+        let c = self.c();
+        let mut out = format!("GWorld: {}\n", c.addr_expr());
+        for r in &self.roots {
+            let cls = c
+                .loc(&r.offs)
+                .and_then(|a| self.ue.proc.read_ptr(a).ok())
+                .filter(|&p| p != 0)
+                .map(|b| self.ue.class_name(b))
+                .unwrap_or_else(|| "(none)".into());
+            out.push_str(&format!("- {}  ({cls})\n", r.label));
+        }
+        out
+    }
+
+    fn make_node(&self, p: &Prop, loc: u64, offs: Vec<u64>) -> Result<UNode, String> {
+        let ue = &self.ue;
+        if is_object(&p.kind) {
+            let ptr = ue.proc.read_ptr(loc).map_err(|e| e.to_string())?;
+            if ptr == 0 {
+                return Err(format!("{} is null", p.name));
+            }
+            let st = ue.obj_class(ptr).ok_or("object has no class")?;
+            Ok(UNode::Obj { base: ptr, st, offs })
+        } else if p.kind == "StructProperty" {
+            let st = ue.prop_extra(p).ok_or("struct type unreadable")?;
+            Ok(UNode::Struct { base: loc, st, offs })
+        } else if p.kind == "ArrayProperty" {
+            let inner = ue.array_inner(p).ok_or("array element type unreadable")?;
+            Ok(UNode::Array { loc, inner, offs })
+        } else {
+            Ok(UNode::Leaf { loc, prop: p.clone(), offs })
+        }
+    }
+
+    fn array_len(&self, loc: u64) -> u64 {
+        let mut nb = [0u8; 4];
+        let _ = self.ue.proc.read(loc + 8, &mut nb);
+        i32::from_le_bytes(nb).clamp(0, 100_000) as u64
+    }
+
+    fn element(&self, loc: u64, inner: &Prop, offs: &[u64], i: u64) -> Result<UNode, String> {
+        let num = self.array_len(loc);
+        if i >= num {
+            return Err(format!("index {i} out of range (array has {num})"));
+        }
+        let data = self.ue.proc.read_ptr(loc).map_err(|e| e.to_string())?;
+        let es = inner.elem_size as u64;
+        let mut eo = offs.to_vec();
+        eo.push(i * es);
+        let mut el = inner.clone();
+        el.offset = 0;
+        self.make_node(&el, data + i * es, eo)
+    }
+
+    pub fn resolve(&self, path: &str) -> Result<UNode, String> {
+        let mut parts = path.split('.').map(str::trim).filter(|s| !s.is_empty());
+        let root_name = parts.next().ok_or("empty path")?;
+        let root = self
+            .roots
+            .iter()
+            .find(|r| r.label.eq_ignore_ascii_case(root_name))
+            .ok_or_else(|| format!("unknown root '{root_name}'. Roots: {}", self.roots.iter().map(|r| r.label).collect::<Vec<_>>().join(", ")))?;
+        let base = self.c().loc(&root.offs).and_then(|a| self.ue.proc.read_ptr(a).ok()).filter(|&p| p != 0).ok_or("root object is null")?;
+        let st = self.ue.obj_class(base).ok_or("root has no class")?;
+        let mut node = UNode::Obj { base, st, offs: root.offs.clone() };
+        for part in parts {
+            let (name, idx) = match part.split_once('[') {
+                Some((n, rest)) => (n.trim(), Some(rest.trim_end_matches(']').trim().parse::<u64>().map_err(|_| format!("bad index in '{part}'"))?)),
+                None => (part, None),
+            };
+            if name.is_empty() {
+                // "[7]" applied to an array node
+                let i = idx.ok_or("empty path segment")?;
+                node = match &node {
+                    UNode::Array { loc, inner, offs } => self.element(*loc, inner, offs, i)?,
+                    _ => return Err("index used on something that isn't an array".into()),
+                };
+                continue;
+            }
+            let (base, st, offs, inline) = match &node {
+                UNode::Obj { base, st, offs } => (*base, *st, offs.clone(), false),
+                UNode::Struct { base, st, offs } => (*base, *st, offs.clone(), true),
+                _ => return Err(format!("can't look up '{name}' inside a value/array")),
+            };
+            let p = self
+                .ue
+                .all_props(st)
+                .into_iter()
+                .find(|p| p.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| format!("no field '{name}' on {}", self.ue.obj_name(st).unwrap_or_default()))?;
+            let co = child_offs(&offs, inline, p.offset);
+            node = self.make_node(&p, base + p.offset, co)?;
+            if let Some(i) = idx {
+                node = match &node {
+                    UNode::Array { loc, inner, offs } => self.element(*loc, inner, offs, i)?,
+                    _ => return Err(format!("'{name}' is not an array")),
+                };
+            }
+        }
+        Ok(node)
+    }
+
+    /// Human-readable value of a property stored at `loc`.
+    pub fn describe(&self, p: &Prop, loc: u64) -> String {
+        let ue = &self.ue;
+        let k = p.kind.as_str();
+        if is_object(k) {
+            return match ue.proc.read_ptr(loc).unwrap_or(0) {
+                0 => "null".into(),
+                ptr => format!("→ {} '{}'", ue.class_name(ptr), ue.obj_name(ptr).unwrap_or_default()),
+            };
+        }
+        match k {
+            "StructProperty" => format!("{{{}}}", ue.prop_extra(p).and_then(|s| ue.obj_name(s)).unwrap_or_default()),
+            "ArrayProperty" => {
+                let inner = ue.array_inner(p).map(|i| {
+                    if i.kind == "StructProperty" {
+                        ue.prop_extra(&i).and_then(|s| ue.obj_name(s)).unwrap_or_default()
+                    } else {
+                        i.kind.trim_end_matches("Property").to_string()
+                    }
+                });
+                format!("[{}] of {}", self.array_len(loc), inner.unwrap_or_default())
+            }
+            "BoolProperty" => {
+                let (bo, mask) = ue.bool_info(p);
+                let mut b = [0u8; 1];
+                let _ = ue.proc.read(loc + bo, &mut b);
+                format!("{}", b[0] & mask != 0)
+            }
+            "NameProperty" => ue.fname(loc).unwrap_or_default(),
+            "StrProperty" => format!("\"{}\"", ue.fstring(loc).unwrap_or_default()),
+            _ => match value_type(p) {
+                Some(ty) => {
+                    let mut b = [0u8; 8];
+                    ue.proc.read(loc, &mut b[..ty.size()]).map(|_| ty.format(&b)).unwrap_or_else(|_| "??".into())
+                }
+                None => format!("({})", k.trim_end_matches("Property")),
+            },
+        }
+    }
+
+    fn summary(&self, base: u64, st: u64) -> String {
+        let ue = &self.ue;
+        let (mut name, mut count) = (None, None);
+        for p in ue.all_props(st) {
+            if name.is_none() && p.kind == "NameProperty" {
+                name = ue.fname(base + p.offset).filter(|n| n != "None");
+            }
+            if p.kind == "StructProperty" {
+                if let Some(inner) = ue.prop_extra(&p) {
+                    for q in ue.all_props(inner) {
+                        let a = base + p.offset + q.offset;
+                        if name.is_none() && q.kind == "NameProperty" {
+                            name = ue.fname(a).filter(|n| n != "None");
+                        }
+                        let ql = q.name.to_lowercase();
+                        if count.is_none() && q.kind == "IntProperty" && ["stack", "count", "amount", "quantity"].iter().any(|w| ql.contains(w)) {
+                            let mut b = [0u8; 4];
+                            if ue.proc.read(a, &mut b).is_ok() {
+                                count = Some(i32::from_le_bytes(b));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match (name, count) {
+            (Some(n), Some(c)) => format!("{n} ×{c}"),
+            (Some(n), None) => n,
+            (None, Some(c)) => format!("×{c}"),
+            _ => String::new(),
+        }
+    }
+
+    pub fn list(&self, path: &str, filter: &str, limit: usize) -> Result<String, String> {
+        let f = filter.to_lowercase();
+        let mut out = Vec::new();
+        let mut total = 0;
+        match self.resolve(path)? {
+            UNode::Obj { base, st, .. } | UNode::Struct { base, st, .. } => {
+                out.push(format!("{path}: {}", self.ue.obj_name(st).unwrap_or_default()));
+                for p in self.ue.all_props(st) {
+                    if !f.is_empty() && !p.name.to_lowercase().contains(&f) {
+                        continue;
+                    }
+                    total += 1;
+                    if out.len() <= limit {
+                        out.push(format!("  {}: {} = {}", p.name, p.kind.trim_end_matches("Property"), self.describe(&p, base + p.offset)));
+                    }
+                }
+            }
+            UNode::Array { loc, inner, offs } => {
+                let n = self.array_len(loc);
+                out.push(format!("{path}: array of {n}"));
+                for i in 0..n {
+                    total += 1;
+                    if out.len() > limit {
+                        continue;
+                    }
+                    let line = match self.element(loc, &inner, &offs, i) {
+                        Ok(UNode::Struct { base, st, .. }) => self.summary(base, st),
+                        Ok(UNode::Obj { base, .. }) => format!("{} '{}'", self.ue.class_name(base), self.ue.obj_name(base).unwrap_or_default()),
+                        Ok(UNode::Leaf { loc, prop, .. }) => self.describe(&prop, loc),
+                        Ok(UNode::Array { .. }) => "(nested array)".into(),
+                        Err(e) => e,
+                    };
+                    out.push(format!("  [{i}] {line}"));
+                }
+            }
+            UNode::Leaf { loc, prop, .. } => {
+                return Ok(format!("{path}: {} = {}", prop.kind.trim_end_matches("Property"), self.describe(&prop, loc)));
+            }
+        }
+        if total + 1 > out.len() {
+            out.push(format!("  … {} more (use a filter)", total + 1 - out.len()));
+        }
+        Ok(out.join("\n"))
+    }
+
+    /// Breadth-first search below `path` for fields whose name contains `query`.
+    pub fn search(&self, path: &str, query: &str, max_depth: usize) -> Result<String, String> {
+        use std::collections::{HashSet, VecDeque};
+        let q = query.to_lowercase();
+        let mut results = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut queue: VecDeque<(UNode, String, usize)> = VecDeque::new();
+        queue.push_back((self.resolve(path)?, path.to_string(), 0));
+        let mut visited = 0;
+        while let Some((node, npath, depth)) = queue.pop_front() {
+            visited += 1;
+            if visited > 4000 || results.len() >= 80 {
+                break;
+            }
+            let (base, st, offs, inline) = match node {
+                UNode::Obj { base, st, offs } => (base, st, offs, false),
+                UNode::Struct { base, st, offs } => (base, st, offs, true),
+                UNode::Array { loc, inner, offs } => {
+                    if inner.kind == "StructProperty" || is_object(&inner.kind) {
+                        for i in 0..self.array_len(loc).min(32) {
+                            if let Ok(n) = self.element(loc, &inner, &offs, i) {
+                                queue.push_back((n, format!("{npath}[{i}]"), depth + 1));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                UNode::Leaf { .. } => continue,
+            };
+            if !seen.insert(base ^ st) {
+                continue;
+            }
+            for p in self.ue.all_props(st) {
+                let child = format!("{npath}.{}", p.name);
+                if p.name.to_lowercase().contains(&q) {
+                    results.push(format!("{child}: {} = {}", p.kind.trim_end_matches("Property"), self.describe(&p, base + p.offset)));
+                }
+                let expandable = matches!(p.kind.as_str(), "StructProperty" | "ArrayProperty")
+                    || (is_object(&p.kind) && !p.kind.starts_with("Class"));
+                if depth + 1 < max_depth && expandable {
+                    let co = child_offs(&offs, inline, p.offset);
+                    if let Ok(n) = self.make_node(&p, base + p.offset, co) {
+                        queue.push_back((n, child, depth + 1));
+                    }
+                }
+            }
+        }
+        if results.is_empty() {
+            return Ok(format!("No fields matching '{query}' within {max_depth} levels of {path}."));
+        }
+        Ok(results.join("\n"))
+    }
+
+    pub fn plan_write(&self, path: &str, value: &str) -> Result<WritePlan, String> {
+        let UNode::Leaf { loc, prop, .. } = self.resolve(path)? else {
+            return Err(format!("{path} is not a single value"));
+        };
+        if prop.kind == "BoolProperty" {
+            let (bo, mask) = self.ue.bool_info(&prop);
+            let on = matches!(value.trim().to_lowercase().as_str(), "true" | "1" | "on" | "yes");
+            return Ok(WritePlan { addr: loc + bo, bytes: vec![if on { 0xFF } else { 0 }], mask: Some(mask), desc: format!("{path} = {on}") });
+        }
+        let ty = value_type(&prop).ok_or_else(|| format!("{} fields can't be written yet", prop.kind))?;
+        let bytes = ty.encode(value).ok_or_else(|| format!("'{value}' is not a valid {}", ty.label()))?;
+        Ok(WritePlan { addr: loc, bytes, mask: None, desc: format!("{path} = {value} (was {})", self.describe(&prop, loc)) })
+    }
+
+    pub fn table_entry(&self, path: &str) -> Result<(ValueType, String, Vec<String>), String> {
+        let UNode::Leaf { prop, offs, .. } = self.resolve(path)? else {
+            return Err(format!("{path} is not a single value"));
+        };
+        let ty = value_type(&prop).ok_or_else(|| format!("{} can't be a table entry yet", prop.kind))?;
+        Ok((ty, self.c().addr_expr(), offs.iter().map(|o| format!("{o:X}")).collect()))
+    }
+
+    pub fn process(&self) -> &Process {
+        &self.ue.proc
+    }
+}
+
+/// Apply a WritePlan (handles bool bitfields).
+pub fn apply_write(proc: &Process, w: &WritePlan) -> anyhow::Result<()> {
+    match w.mask {
+        None => proc.write(w.addr, &w.bytes),
+        Some(mask) => {
+            let mut b = [0u8; 1];
+            proc.read(w.addr, &mut b)?;
+            let nb = if w.bytes[0] != 0 { b[0] | mask } else { b[0] & !mask };
+            proc.write(w.addr, &[nb])
         }
     }
 }

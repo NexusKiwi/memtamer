@@ -152,6 +152,25 @@ pub struct App {
     ptr_value: String,
     ptr_undo: Option<Vec<PtrPath>>,
     ue_view: crate::ue_view::UeView,
+
+    // AI agent access (MCP)
+    agent_rx: Option<std::sync::mpsc::Receiver<crate::agent::Request>>,
+    agent_wake: Arc<Mutex<Option<egui::Context>>>,
+    agent_enabled: bool,
+    agent_auto_write: bool,
+    pending: Vec<PendingWrite>,
+    agent_scan: Option<(ValueType, Results)>,
+}
+
+enum WriteTarget {
+    Ue(crate::ue_view::WritePlan),
+    Raw { addr: u64, bytes: Vec<u8> },
+}
+
+struct PendingWrite {
+    desc: String,
+    target: WriteTarget,
+    reply: std::sync::mpsc::Sender<Result<String, String>>,
 }
 
 impl App {
@@ -195,7 +214,14 @@ impl App {
             ptr_value: String::new(),
             ptr_undo: None,
             ue_view: Default::default(),
+            agent_rx: None,
+            agent_wake: Arc::new(Mutex::new(None)),
+            agent_enabled: false,
+            agent_auto_write: false,
+            pending: Vec::new(),
+            agent_scan: None,
         };
+        app.agent_rx = crate::agent::start_server(app.agent_wake.clone());
         if autosave_path().exists() {
             app.load_ptr_file(&autosave_path());
             if !app.ptr_paths.is_empty() {
@@ -367,6 +393,27 @@ impl App {
                 }
             }
         }
+        {
+            let mut w = self.agent_wake.lock().unwrap();
+            if w.is_none() {
+                *w = Some(ctx.clone());
+            }
+        }
+        let reqs: Vec<crate::agent::Request> = match &self.agent_rx {
+            Some(rx) => rx.try_iter().collect(),
+            None => Vec::new(),
+        };
+        for r in reqs {
+            crate::log!("agent call {} {}", r.tool, r.args);
+            if !self.agent_enabled {
+                let _ = r.reply.send(Err("Agent access is turned off in memtamer. Ask the user to tick '🤖 Agent access' at the top of the memtamer window.".into()));
+                continue;
+            }
+            if let Some(res) = self.handle_agent(&r.tool, &r.args, &r.reply) {
+                crate::log!("agent result {}: {}", r.tool, match &res { Ok(t) => t.lines().next().unwrap_or("").to_string(), Err(e) => format!("ERROR {e}") });
+                let _ = r.reply.send(res);
+            }
+        }
         // Dropped .CT files.
         let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>());
         for p in dropped {
@@ -415,6 +462,17 @@ impl App {
                 self.status = "Detached.".into();
             }
 
+            ui.separator();
+            let was = self.agent_enabled;
+            ui.checkbox(&mut self.agent_enabled, "🤖 Agent access").on_hover_text(
+                "Let an AI agent (via `memtamer --mcp`) use memtamer. Writes still need your approval unless allowed below.",
+            );
+            if was != self.agent_enabled {
+                crate::log!("agent access {}", if self.agent_enabled { "ENABLED" } else { "disabled" });
+            }
+            if self.agent_enabled {
+                ui.checkbox(&mut self.agent_auto_write, "writes without asking");
+            }
             ui.separator();
             ui.label("Launch:");
             let sel = self
@@ -1085,6 +1143,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
 
+        self.approval_window(&ctx);
         let locked = crate::guard::locked();
         egui::Panel::top("top").show(ui, |ui| {
             if locked {
@@ -1143,5 +1202,269 @@ impl eframe::App for App {
                 }
             }
         });
+    }
+}
+
+// ---------------------------------------------------------------- agent tools
+
+fn parse_type(s: &str) -> Option<ValueType> {
+    let l = s.trim().to_lowercase();
+    ValueType::from_ce(s).or(match l.as_str() {
+        "byte" | "u8" | "int8" | "1" => Some(ValueType::Byte),
+        "int16" | "i16" | "short" | "2" => Some(ValueType::I16),
+        "int" | "int32" | "i32" | "4 byte" | "4bytes" | "4" => Some(ValueType::I32),
+        "int64" | "i64" | "long" | "8" => Some(ValueType::I64),
+        "float" | "f32" => Some(ValueType::F32),
+        "double" | "f64" => Some(ValueType::F64),
+        _ => None,
+    })
+}
+
+fn parse_cmp(s: &str) -> Option<Cmp> {
+    Some(match s.trim().to_lowercase().as_str() {
+        "exact" | "equal" | "=" => Cmp::Exact,
+        "bigger" | ">" => Cmp::Bigger,
+        "smaller" | "<" => Cmp::Smaller,
+        "unknown" => Cmp::Unknown,
+        "increased" => Cmp::Increased,
+        "decreased" => Cmp::Decreased,
+        "changed" => Cmp::Changed,
+        "unchanged" => Cmp::Unchanged,
+        _ => return None,
+    })
+}
+
+impl App {
+    fn approval_window(&mut self, ctx: &egui::Context) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut decided: Vec<(usize, bool)> = Vec::new();
+        egui::Window::new("🤖 Agent wants to write")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 80.0])
+            .show(ctx, |ui| {
+                for (i, p) in self.pending.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(&p.desc);
+                        if ui.button("✔ Approve").clicked() {
+                            decided.push((i, true));
+                        }
+                        if ui.button("✖ Deny").clicked() {
+                            decided.push((i, false));
+                        }
+                    });
+                }
+            });
+        for (i, ok) in decided.into_iter().rev() {
+            let p = self.pending.remove(i);
+            let res = if ok { self.do_write(&p.target, &p.desc) } else { Err(format!("The user denied: {}", p.desc)) };
+            crate::log!("agent write {} -> {:?}", p.desc, res);
+            let _ = p.reply.send(res);
+        }
+    }
+
+    fn do_write(&mut self, t: &WriteTarget, desc: &str) -> Result<String, String> {
+        let proc = self.proc.as_ref().ok_or("not attached")?;
+        let r = match t {
+            WriteTarget::Ue(w) => crate::ue_view::apply_write(proc, w),
+            WriteTarget::Raw { addr, bytes } => proc.write(*addr, bytes),
+        };
+        match r {
+            Ok(()) => {
+                self.status = format!("Agent wrote: {desc}");
+                Ok(format!("Written: {desc}"))
+            }
+            Err(e) => Err(format!("Write failed: {e}")),
+        }
+    }
+
+    fn request_write(&mut self, target: WriteTarget, desc: String, reply: &std::sync::mpsc::Sender<Result<String, String>>) -> Option<Result<String, String>> {
+        if self.agent_auto_write {
+            return Some(self.do_write(&target, &desc));
+        }
+        self.status = "🤖 The agent is asking to write a value — approve or deny it.".into();
+        self.pending.push(PendingWrite { desc, target, reply: reply.clone() });
+        None // replied when the user decides
+    }
+
+    fn engine(&mut self) -> Result<crate::ue_view::UeCtx, String> {
+        let proc = self.proc.clone().ok_or("Not attached to a game. Use list_games + attach first.")?;
+        self.ue_view.engine(&proc)
+    }
+
+    /// Run one agent tool. None = reply later (waiting for approval).
+    fn handle_agent(&mut self, tool: &str, a: &serde_json::Value, reply: &std::sync::mpsc::Sender<Result<String, String>>) -> Option<Result<String, String>> {
+        let s = |k: &str| a[k].as_str().map(str::to_string).or_else(|| a[k].as_i64().map(|v| v.to_string())).or_else(|| a[k].as_f64().map(|v| v.to_string())).unwrap_or_default();
+        let n = |k: &str, d: u64| a[k].as_u64().or_else(|| a[k].as_str().and_then(|v| v.parse().ok())).unwrap_or(d);
+        if crate::guard::locked() && !matches!(tool, "status" | "list_games") {
+            return Some(Err(format!("Anti-cheat lockdown: {}. memtamer will not touch memory.", crate::guard::reason())));
+        }
+        Some(match tool {
+            "status" => {
+                let ue = match self.proc.clone() {
+                    None => "n/a".to_string(),
+                    Some(p) => match self.ue_view.engine(&p) {
+                        Ok(_) => "loaded (use ue_roots)".into(),
+                        Err(e) => e,
+                    },
+                };
+                Ok(format!(
+                    "Attached: {}\nAnti-cheat guard: {}\nAgent writes: {}\nUnreal reader: {ue}\nAgent scan: {}\nTable entries: {}",
+                    if self.proc_label.is_empty() { "no".into() } else { self.proc_label.clone() },
+                    if crate::guard::locked() { format!("LOCKDOWN ({})", crate::guard::reason()) } else { "clear".into() },
+                    if self.agent_auto_write { "allowed without asking" } else { "each write needs the user's approval" },
+                    self.agent_scan.as_ref().map(|(t, r)| format!("{} ({})", r.count_label(*t), t.label())).unwrap_or_else(|| "none".into()),
+                    self.entries.len()
+                ))
+            }
+            "list_games" => {
+                self.running = games::running_games();
+                if self.running.is_empty() {
+                    Ok("No Proton/Wine games running.".into())
+                } else {
+                    Ok(self
+                        .running
+                        .iter()
+                        .map(|g| format!("pid {}  {}  {}", g.pid, g.exe, self.game_name(g.app_id).unwrap_or("")))
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            "attach" => {
+                let pid = n("pid", 0) as i32;
+                match self.running.iter().find(|g| g.pid == pid).cloned() {
+                    Some(g) => {
+                        self.attach(&g);
+                        if self.proc.is_some() { Ok(self.status.clone()) } else { Err(self.status.clone()) }
+                    }
+                    None => Err(format!("pid {pid} is not in list_games")),
+                }
+            }
+            "ue_roots" => self.engine().map(|e| e.roots_text()),
+            "ue_list" => self.engine().and_then(|e| e.list(&s("path"), &s("filter"), n("limit", 150) as usize)),
+            "ue_read" => self.engine().and_then(|e| e.list(&s("path"), "", 150)),
+            "ue_search" => self.engine().and_then(|e| e.search(&s("path"), &s("query"), n("depth", 4).clamp(1, 6) as usize)),
+            "ue_write" => match self.engine().and_then(|e| e.plan_write(&s("path"), &s("value"))) {
+                Ok(plan) => {
+                    let desc = plan.desc.clone();
+                    return self.request_write(WriteTarget::Ue(plan), desc, reply);
+                }
+                Err(e) => Err(e),
+            },
+            "ue_add_to_table" => match self.engine().and_then(|e| e.table_entry(&s("path"))) {
+                Ok((ty, address, offsets)) => {
+                    let desc = s("description");
+                    self.add_entry(desc.clone(), 0, EntryKind::Value { ty, address: address.clone(), offsets: offsets.clone() });
+                    self.status = format!("Agent added '{desc}' to the table.");
+                    Ok(format!("Added '{desc}' ({}) = {address} offsets {}", ty.label(), offsets.join(",")))
+                }
+                Err(e) => Err(e),
+            },
+            "scan_first" | "scan_next" => {
+                let Some(proc) = self.proc.clone() else { return Some(Err("Not attached.".into())) };
+                let ty = if tool == "scan_first" {
+                    match parse_type(&s("type")) {
+                        Some(t) => t,
+                        None => return Some(Err("type must be Byte|2 Bytes|4 Bytes|8 Bytes|Float|Double".into())),
+                    }
+                } else {
+                    match &self.agent_scan {
+                        Some((t, _)) => *t,
+                        None => return Some(Err("No scan yet — use scan_first.".into())),
+                    }
+                };
+                let Some(cmp) = parse_cmp(&s("compare")) else { return Some(Err("unknown compare".into())) };
+                let Some(q) = Query::new(ty, cmp, &s("value")) else { return Some(Err("this comparison needs a numeric value".into())) };
+                let progress = AtomicU64::new(0);
+                let t0 = Instant::now();
+                let r = if tool == "scan_first" {
+                    scan::first_scan(&proc, &q, &progress)
+                } else {
+                    let (_, prev) = self.agent_scan.take().unwrap();
+                    scan::next_scan(&proc, &q, &prev, &progress)
+                };
+                let msg = format!("{} in {:.1}s", r.count_label(ty), t0.elapsed().as_secs_f32());
+                self.agent_scan = Some((ty, r));
+                Ok(msg)
+            }
+            "scan_results" => match (&self.agent_scan, &self.proc) {
+                (Some((ty, Results::Hits(h))), Some(p)) => {
+                    let lim = n("limit", 30) as usize;
+                    let mut out: Vec<String> = h
+                        .iter()
+                        .take(lim)
+                        .map(|h| {
+                            let mut b = [0u8; 8];
+                            let v = p.read(h.addr, &mut b[..ty.size()]).map(|_| ty.format(&b)).unwrap_or_else(|_| "??".into());
+                            format!("{:X} = {v}", h.addr)
+                        })
+                        .collect();
+                    if h.len() > lim {
+                        out.push(format!("… {} more", h.len() - lim));
+                    }
+                    Ok(if out.is_empty() { "0 results".into() } else { out.join("\n") })
+                }
+                (Some((_, Results::Snapshot { .. })), _) => Ok("Snapshot taken (unknown value). Run scan_next with changed/increased/decreased first.".into()),
+                _ => Err("No scan yet.".into()),
+            },
+            "read_value" => {
+                let Some(p) = self.proc.clone() else { return Some(Err("Not attached.".into())) };
+                let Some(ty) = parse_type(&s("type")) else { return Some(Err("bad type".into())) };
+                match ct::resolve(&p, &s("address"), &[]) {
+                    Ok(addr) => {
+                        let mut b = [0u8; 8];
+                        p.read(addr, &mut b[..ty.size()]).map(|_| format!("{addr:X} = {}", ty.format(&b))).map_err(|e| e.to_string())
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            "write_value" => {
+                let Some(p) = self.proc.clone() else { return Some(Err("Not attached.".into())) };
+                let Some(ty) = parse_type(&s("type")) else { return Some(Err("bad type".into())) };
+                let Some(bytes) = ty.encode(&s("value")) else { return Some(Err("bad value".into())) };
+                match ct::resolve(&p, &s("address"), &[]) {
+                    Ok(addr) => {
+                        let desc = format!("{addr:X} ({}) = {}", ty.label(), s("value"));
+                        return self.request_write(WriteTarget::Raw { addr, bytes }, desc, reply);
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            "table_list" => {
+                let proc = self.proc.clone();
+                let lines: Vec<String> = self
+                    .entries
+                    .iter()
+                    .map(|e| match &e.kind {
+                        EntryKind::Value { ty, address, offsets } => {
+                            let v = proc
+                                .as_ref()
+                                .and_then(|p| {
+                                    let a = ct::resolve(p, address, offsets).ok()?;
+                                    let mut b = [0u8; 8];
+                                    p.read(a, &mut b[..ty.size()]).ok()?;
+                                    Some(ty.format(&b))
+                                })
+                                .unwrap_or_else(|| "??".into());
+                            format!("{}{} = {v}  ({}{}{})", "  ".repeat(e.depth), e.desc, ty.label(), if e.frozen { ", frozen" } else { "" }, if offsets.is_empty() { String::new() } else { format!(", {address} +{}", offsets.join(",")) })
+                        }
+                        EntryKind::Group => format!("{}[{}]", "  ".repeat(e.depth), e.desc),
+                        EntryKind::Note(n) => format!("{}{} — {n}", "  ".repeat(e.depth), e.desc),
+                    })
+                    .collect();
+                Ok(if lines.is_empty() { "Table is empty.".into() } else { lines.join("\n") })
+            }
+            "table_add" => {
+                let Some(ty) = parse_type(&s("type")) else { return Some(Err("bad type".into())) };
+                let offsets: Vec<String> = a["offsets"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                let desc = s("description");
+                self.add_entry(desc.clone(), 0, EntryKind::Value { ty, address: s("address"), offsets });
+                self.status = format!("Agent added '{desc}' to the table.");
+                Ok(format!("Added '{desc}'."))
+            }
+            other => Err(format!("unknown tool '{other}'")),
+        })
     }
 }

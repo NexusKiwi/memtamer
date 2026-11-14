@@ -17,6 +17,11 @@ It attaches to a running game, or launches a Steam game and attaches to it, with
 - **Unreal Engine object reader (UE 4.23+ / 5.x).** Finds FNamePool, FUObjectArray and GWorld
   by their structure. A live object browser lets you open the player, inventory and game state
   by name. Any field can be added to the table as a restart-proof pointer path from GWorld.
+- **AI agent access (MCP).** `memtamer --mcp` is a stdio MCP server that forwards tool calls
+  to the open memtamer window over a private socket. The tools cover status, attaching,
+  Unreal search, listing, reading and writing, the value scanner, and the table. Access is
+  off until you tick 🤖 Agent access, and every write needs your approval. Register it with
+  `claude mcp add --scope user memtamer -- /path/to/memtamer --mcp`.
 - **Logging** to `~/.local/state/memtamer/memtamer.log`, including write read-back checks.
 
 ## Rules

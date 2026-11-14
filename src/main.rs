@@ -1,3 +1,4 @@
+mod agent;
 mod app;
 mod ct;
 mod games;
@@ -15,6 +16,11 @@ mod tests;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--mcp") {
+        // stdio MCP bridge: no memory access, no guard needed, stdout = protocol only.
+        agent::run_bridge();
+        return Ok(());
+    }
     let cli = args.get(1).is_some_and(|a| a.starts_with("--"));
     if !cli {
         log::init(); // CLI test modes print to stderr instead of rotating the GUI's log
