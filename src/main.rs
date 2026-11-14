@@ -7,6 +7,7 @@ mod hotkeys;
 #[macro_use]
 mod log;
 mod mem;
+mod perms;
 mod ptrscan;
 mod scan;
 mod sound;
@@ -18,6 +19,22 @@ mod tests;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--install-desktop") {
+        match perms::install_desktop_entry() {
+            Ok(m) => println!("{m}"),
+            Err(e) => eprintln!("failed: {e}"),
+        }
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--check-access") {
+        let a = perms::check();
+        println!("ptrace_scope={} cap_sys_ptrace={} -> {:?}", perms::ptrace_scope(), perms::has_ptrace_cap(), a);
+        let e = perms::explain(&a);
+        if !e.is_empty() {
+            println!("{e}");
+        }
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--mcp") {
         // stdio MCP bridge: no memory access, no guard needed, stdout = protocol only.
         agent::run_bridge();

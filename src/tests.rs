@@ -253,3 +253,14 @@ fn sound_cues_are_valid_wavs() {
     }
     println!("WAVDIR={}", dir.display());
 }
+
+#[test]
+fn ptrace_scope_decisions() {
+    use crate::perms::{decide, Access};
+    assert_eq!(decide(0, false, false), Access::Ok); // Fedora default
+    assert_eq!(decide(1, false, false), Access::NeedsCapability { scope: 1 }); // Arch/CachyOS/Ubuntu default
+    assert_eq!(decide(1, true, false), Access::Ok); // after setcap
+    assert_eq!(decide(2, false, false), Access::NeedsCapability { scope: 2 });
+    assert_eq!(decide(2, true, false), Access::Ok);
+    assert_eq!(decide(3, true, true), Access::Disabled); // nothing helps until reboot
+}

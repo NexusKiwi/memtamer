@@ -34,6 +34,33 @@ It attaches to a running game, or launches a Steam game and attaches to it, with
 Single-player only, or co-op games with no anti-cheat. Use memtamer only where you would not
 affect other players.
 
+## Installing on Linux
+
+1. **Get the binary.** Download `memtamer` from Releases, or build it yourself:
+   ```sh
+   # needs Rust: https://rustup.rs
+   git clone https://github.com/NexusKiwi/memtamer && cd memtamer
+   cargo build --release            # binary: target/release/memtamer
+   ```
+2. **Add it to your app menu** (optional):
+   ```sh
+   ./memtamer --install-desktop
+   ```
+3. **Allow memory access.** Check with `./memtamer --check-access`.
+   - **Fedora:** works out of the box, because `kernel.yama.ptrace_scope = 0`.
+   - **Arch, CachyOS, Ubuntu and others:** the default is `ptrace_scope = 1`, which blocks
+     attaching to games that Steam started. memtamer shows a notice with a **Grant permission**
+     button, which runs `pkexec setcap cap_sys_ptrace=eip <memtamer>`. Restart memtamer
+     afterwards. Re-grant whenever you replace or rebuild the binary, because a new file loses
+     the capability. The manual equivalent is `sudo setcap cap_sys_ptrace=eip ./memtamer`.
+   - `ptrace_scope = 3` disables attaching completely until you change it and reboot.
+4. **Hotkeys** need a desktop with the GlobalShortcuts portal: KDE Plasma 5.27+, GNOME 48+, or
+   Hyprland. The first time, the desktop asks you to confirm the shortcuts.
+5. **Sounds** play through `pw-play` (PipeWire) or `paplay` (PulseAudio).
+6. **AI agent** (optional):
+   `claude mcp add --scope user memtamer -- /path/to/memtamer --mcp`. Tick
+   🤖 Agent access in memtamer when you want the agent to be able to use it.
+
 ## Build
 
 ```sh
@@ -41,13 +68,26 @@ cargo build --release
 ./target/release/memtamer
 ```
 
-It requires `kernel.yama.ptrace_scope = 0`, or `CAP_SYS_PTRACE` on the binary.
+### Portable release binary
+
+A normal build links against your system's glibc. glibc 2.43 and 2.44 added new symbol
+versions for some maths functions, so a binary built on a new distro won't start on an older
+one. Release binaries are built against glibc 2.34 with
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
+
+```sh
+pip install --user ziglang && cargo install cargo-zigbuild
+cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.34
+# -> target/x86_64-unknown-linux-gnu/release/memtamer  (runs on glibc >= 2.34)
+```
 
 ## Developer CLI
 
 These modes print to stderr and leave the GUI log alone:
 
 ```
+memtamer --check-access          # can memtamer read game memory on this system?
+memtamer --install-desktop       # add an app menu entry for this binary
 memtamer --ptrscan <pid> <hexaddr> [levels] [maxoff]
 memtamer --check-ptrs <pid> <file>
 memtamer --refs <pid> <hexaddr> <maxoff> [depth]

@@ -79,7 +79,14 @@ pub fn start(wake: Arc<Mutex<Option<eframe::egui::Context>>>) -> Hotkeys {
                 Cmd::Bind(list) => portal.bind(&list).map(Event::Bound),
                 Cmd::Configure => portal.configure().map(|_| Event::Bound(vec![])),
             };
-            send(r.unwrap_or_else(|e| Event::Error(e.to_string())));
+            send(r.unwrap_or_else(|e| {
+                let m = e.to_string();
+                Event::Error(if m.contains("UnknownMethod") || m.contains("UnknownInterface") || m.contains("No such interface") {
+                    "your desktop doesn't support global shortcuts (needs KDE Plasma 5.27+, GNOME 48+, or Hyprland's portal).".into()
+                } else {
+                    m
+                })
+            }));
         }
     });
     Hotkeys { cmd: ctx, events: erx }

@@ -254,6 +254,7 @@ pub struct App {
     hk_editor: Option<HkEditor>,
     hk_sound: bool,
     hk_notify: bool,
+    access: crate::perms::Access,
 }
 
 fn settings_path() -> PathBuf {
@@ -330,7 +331,9 @@ impl App {
             hk_editor: None,
             hk_sound: load_setting("hotkey_sound", true),
             hk_notify: load_setting("hotkey_notify", false),
+            access: crate::perms::check(),
         };
+        crate::log!("memory access: ptrace_scope={} cap={} -> {:?}", crate::perms::ptrace_scope(), crate::perms::has_ptrace_cap(), app.access);
         app.hk = Some(crate::hotkeys::start(app.agent_wake.clone()));
         app.agent_rx = crate::agent::start_server(app.agent_wake.clone());
         if autosave_path().exists() {
@@ -367,7 +370,10 @@ impl App {
                 self.proc = Some(p);
                 self.last_ac_check = Instant::now();
             }
-            Err(e) => self.status = format!("Attach failed: {e}"),
+            Err(e) => {
+                let hint = if self.access != crate::perms::Access::Ok { " — see the permission notice at the top." } else { "" };
+                self.status = format!("Attach failed: {e}{hint}");
+            }
         }
     }
 
@@ -1336,6 +1342,23 @@ impl eframe::App for App {
                         format!("⛔ Anti-cheat lockdown — memory access disabled. {}", crate::guard::reason()),
                     );
                 });
+            }
+            if self.access != crate::perms::Access::Ok {
+                let mut grant = false;
+                egui::Frame::new().fill(Color32::from_rgb(110, 80, 10)).inner_margin(6.0).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(Color32::WHITE, format!("🔒 {}", crate::perms::explain(&self.access)));
+                        if matches!(self.access, crate::perms::Access::NeedsCapability { .. }) && ui.button("Grant permission").clicked() {
+                            grant = true;
+                        }
+                    });
+                });
+                if grant {
+                    self.status = match crate::perms::grant() {
+                        Ok(m) | Err(m) => m,
+                    };
+                    crate::log!("grant ptrace capability: {}", self.status);
+                }
             }
             ui.add_space(4.0);
             ui.add_enabled_ui(!locked, |ui| self.top_bar(ui));
