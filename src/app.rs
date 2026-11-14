@@ -239,6 +239,19 @@ pub struct App {
     hk: Option<crate::hotkeys::Hotkeys>,
     hk_dirty_since: Option<Instant>,
     hk_editor: Option<HkEditor>,
+    hk_sound: bool,
+    hk_notify: bool,
+}
+
+fn settings_path() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/memtamer/settings")
+}
+
+fn load_setting(key: &str, default: bool) -> bool {
+    std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix(&format!("{key}=")).map(|v| v.trim() == "true")))
+        .unwrap_or(default)
 }
 
 enum WriteTarget {
@@ -302,6 +315,8 @@ impl App {
             hk: None,
             hk_dirty_since: None,
             hk_editor: None,
+            hk_sound: load_setting("hotkey_sound", true),
+            hk_notify: load_setting("hotkey_notify", false),
         };
         app.hk = Some(crate::hotkeys::start(app.agent_wake.clone()));
         app.agent_rx = crate::agent::start_server(app.agent_wake.clone());
@@ -1669,9 +1684,26 @@ impl App {
         }
     }
 
+    fn save_settings(&self) {
+        let p = settings_path();
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        let _ = std::fs::write(&p, format!("hotkey_sound={}\nhotkey_notify={}\n", self.hk_sound, self.hk_notify));
+    }
+
+    fn feedback(&self, cue: crate::sound::Cue, title: &str, body: String) {
+        if self.hk_sound {
+            crate::sound::play(cue);
+        }
+        if self.hk_notify {
+            crate::sound::notify(title.to_string(), body);
+        }
+    }
+
     fn run_hotkey(&mut self, ei: usize, hi: usize) {
+        use crate::sound::Cue;
         let Some(proc) = self.proc.clone() else {
             self.status = "Hotkey pressed, but memtamer isn't attached to a game.".into();
+            self.feedback(Cue::Error, "memtamer", "Not attached to a game".into());
             return;
         };
         let e = &self.entries[ei];
@@ -1684,6 +1716,7 @@ impl App {
             Ok(a) => a,
             Err(err) => {
                 self.status = format!("Hotkey '{desc}': {err}");
+                self.feedback(Cue::Error, &desc, err.to_string());
                 return;
             }
         };
@@ -1702,6 +1735,7 @@ impl App {
                 drop(f);
                 self.status = format!("⌨ {desc}: {}", if frozen { "frozen" } else { "unfrozen" });
                 crate::log!("hotkey {} -> {desc} freeze={frozen}", h.keys());
+                self.feedback(if frozen { Cue::On } else { Cue::Off }, &desc, if frozen { "Frozen".into() } else { "Unfrozen".into() });
                 None
             }
             HkAction::Set(v) => ty.encode(v),
@@ -1728,8 +1762,23 @@ impl App {
                     }
                     self.status = format!("⌨ {desc}: {} → {}", h.label(), ty.format(&bytes));
                     crate::log!("hotkey {} -> {desc}: {} ({})", h.keys(), h.label(), ty.format(&bytes));
+                    // Toggles: the first value is "on" (rising chirp), the second "off".
+                    let cue = match &h.action {
+                        HkAction::Toggle(a, _) if ty.encode(a).as_deref() == Some(&bytes[..]) => Cue::On,
+                        HkAction::Toggle(..) => Cue::Off,
+                        _ => Cue::Blip,
+                    };
+                    let state = match cue {
+                        Cue::On => "ON".to_string(),
+                        Cue::Off => "OFF".to_string(),
+                        _ => ty.format(&bytes),
+                    };
+                    self.feedback(cue, &desc, state);
                 }
-                Err(err) => self.status = format!("Hotkey write failed: {err}"),
+                Err(err) => {
+                    self.status = format!("Hotkey write failed: {err}");
+                    self.feedback(Cue::Error, &desc, format!("Write failed: {err}"));
+                }
             }
         }
     }
@@ -1744,6 +1793,7 @@ impl App {
         let mut remove_hk: Option<usize> = None;
         let mut add: Option<Hotkey> = None;
         let mut configure = false;
+        let mut settings_changed = false;
         let title = format!("⌨ Hotkeys — {}", self.entries[ei].desc);
         egui::Window::new(title).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             let e = &self.entries[ei];
@@ -1819,6 +1869,17 @@ impl App {
                 }
             }
             ui.separator();
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut self.hk_sound, "🔊 Sound when a hotkey fires").changed() {
+                    settings_changed = true;
+                    if self.hk_sound {
+                        crate::sound::play(crate::sound::Cue::On);
+                    }
+                }
+                if ui.checkbox(&mut self.hk_notify, "Desktop notification").changed() {
+                    settings_changed = true;
+                }
+            });
             ui.weak("KDE asks you to confirm new shortcuts once. Keys can be changed later in System Settings → Shortcuts.");
             if ui.button("Open desktop shortcut settings…").clicked() {
                 configure = true;
@@ -1832,6 +1893,9 @@ impl App {
             crate::log!("hotkey added to '{}': {} -> {}", self.entries[ei].desc, h.trigger, h.label());
             self.entries[ei].hotkeys.push(h);
             self.hk_dirty_since = Some(Instant::now());
+        }
+        if settings_changed {
+            self.save_settings();
         }
         if configure {
             if let Some(hk) = &self.hk {

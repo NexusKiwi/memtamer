@@ -25,6 +25,8 @@ It attaches to a running game, or launches a Steam game and attaches to it, with
 - **Global hotkeys** through the XDG GlobalShortcuts portal (KDE Plasma, GNOME 48+). Each
   entry can have hotkeys to toggle a freeze, set a value, toggle between two values, or
   increase/decrease a value. They are saved in `.CT` files in Cheat Engine's `<Hotkeys>` format.
+  A generated sound plays when a hotkey fires: a rising chirp for on, a falling chirp for off,
+  a blip, or an error buzz. Desktop notifications are optional.
 - **Logging** to `~/.local/state/memtamer/memtamer.log`, including write read-back checks.
 
 ## Rules

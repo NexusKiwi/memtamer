@@ -237,3 +237,17 @@ fn hotkeys_roundtrip_and_key_names() {
     let back = ct::parse(&ct::to_xml(&save)).unwrap();
     assert_eq!(back[0].hotkeys, e[0].hotkeys);
 }
+
+#[test]
+fn sound_cues_are_valid_wavs() {
+    use crate::sound::{wav, Cue};
+    let dir = std::env::temp_dir().join(format!("memtamer-wavtest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, c) in [("on", Cue::On), ("off", Cue::Off), ("blip", Cue::Blip), ("error", Cue::Error)] {
+        let w = wav(c);
+        assert_eq!(&w[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(w[4..8].try_into().unwrap()) as usize, w.len() - 8);
+        std::fs::write(dir.join(format!("{name}.wav")), w).unwrap();
+    }
+    println!("WAVDIR={}", dir.display());
+}

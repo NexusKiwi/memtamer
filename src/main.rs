@@ -9,6 +9,7 @@ mod log;
 mod mem;
 mod ptrscan;
 mod scan;
+mod sound;
 mod ue;
 mod ue_view;
 mod value;
