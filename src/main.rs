@@ -1,6 +1,7 @@
 // Release builds on Windows are GUI apps (no console window).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod aa;
 mod agent;
 mod app;
 mod ct;
@@ -42,6 +43,16 @@ fn main() -> eframe::Result {
     if args.get(1).map(String::as_str) == Some("--mcp") {
         // stdio MCP bridge: no memory access, no guard needed, stdout = protocol only.
         agent::run_bridge();
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--aa-check") {
+        // Offline: what memtamer can do with each Auto Assembler script in a table.
+        for path in &args[2..] {
+            match ct::load(std::path::Path::new(path)) {
+                Ok(entries) => println!("{}", aa::check::render(path, &aa::check::analyze(&entries))),
+                Err(e) => eprintln!("{path}: {e}"),
+            }
+        }
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("--selftest") {

@@ -31,6 +31,10 @@ pub struct CtEntry {
     pub hotkeys: Vec<CtHotkey>,
     /// memtamer extension: name-based Unreal path (CE ignores unknown tags).
     pub ue_path: Option<String>,
+    /// CE's entry ID (scripts look entries up with getMemoryRecordByID).
+    pub id: Option<u32>,
+    /// Auto Assembler source of script entries.
+    pub script: Option<String>,
 }
 
 /// A Cheat Engine hotkey: action name, Windows virtual-key codes, optional values.
@@ -113,7 +117,9 @@ fn walk(src: &str, list: roxmltree::Node, depth: usize, out: &mut Vec<CtEntry>) 
         let raw = matches!(kind, Kind::Script | Kind::Unsupported(_)).then(|| src[e.range()].to_string());
         let hotkeys = parse_hotkeys(e);
         let ue_path = Some(text_of(e, "memtamerUePath")).filter(|s| !s.is_empty());
-        out.push(CtEntry { desc, kind, address, offsets, depth, raw, hotkeys, ue_path });
+        let id = text_of(e, "ID").parse().ok();
+        let script = matches!(kind, Kind::Script).then(|| child(e, "AssemblerScript").and_then(|s| s.text()).unwrap_or("").to_string());
+        out.push(CtEntry { desc, kind, address, offsets, depth, raw, hotkeys, ue_path, id, script });
         if let Some(kids) = child(e, "CheatEntries") {
             walk(src, kids, depth + 1, out);
         }

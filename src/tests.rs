@@ -264,3 +264,73 @@ fn ptrace_scope_decisions() {
     assert_eq!(decide(2, true, false), Access::Ok);
     assert_eq!(decide(3, true, true), Access::Disabled); // nothing helps until reboot
 }
+
+mod aa_parse {
+    use crate::aa::{self, Stmt, lua};
+
+    fn instr(m: &str, o: &str) -> Stmt {
+        Stmt::Instr { mnemonic: m.into(), operands: o.into() }
+    }
+
+    #[test]
+    fn stamina_script_sections_and_statements() {
+        let src = "{ header\n comment }\n[ENABLE]\naobscanmodule(stamina_pointer,Game.exe,F3 0F 11 89 ?? ?? ?? ?? 48 8B D9) // unique\nalloc(newmem,$1000,stamina_pointer)\nlabel(return)\nnewmem:\n  movss xmm1,[rcx+00000924] //Max\n  jmp return\nstamina_pointer:\n  jmp newmem\n  nop 3\nreturn:\nregistersymbol(stamina_pointer)\n[DISABLE]\nstamina_pointer:\n  readmem(orig_stamina,8)\ndealloc(newmem)\n";
+        let s = aa::parse(src);
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        assert!(s.has_sections);
+        let e: Vec<&Stmt> = s.enable.iter().map(|l| &l.stmt).collect();
+        assert_eq!(
+            e[0],
+            &Stmt::Directive { name: "aobscanmodule".into(), args: vec!["stamina_pointer".into(), "Game.exe".into(), "F3 0F 11 89 ?? ?? ?? ?? 48 8B D9".into()] }
+        );
+        assert_eq!(e[3], &Stmt::LabelDef("newmem".into()));
+        assert_eq!(e[4], &instr("movss", "xmm1,[rcx+00000924]"));
+        assert_eq!(e[8], &Stmt::Nop("3".into()));
+        assert_eq!(s.enable[0].no, 4, "line numbers survive the block comment");
+        assert_eq!(s.disable.len(), 3);
+    }
+
+    #[test]
+    fn defines_before_enable_apply_to_both_sections() {
+        let src = "define(address,\"Mod.AFGWeapon::FireAmmunition\"+87)\ndefine(bytes,FF 8F 40 05 00 00)\n[ENABLE]\nassert(address,bytes)\naddress:\n  jmp newmem\n[DISABLE]\naddress:\n  db bytes\n";
+        let s = aa::parse(src);
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        assert!(s.enable.iter().any(|l| l.stmt == Stmt::LabelDef("\"Mod.AFGWeapon::FireAmmunition\"+87".into())));
+        assert!(s.disable.iter().any(|l| l.stmt == Stmt::Data { width: 1, items: "FF 8F 40 05 00 00".split(' ').map(String::from).collect() }));
+    }
+
+    #[test]
+    fn data_with_casts_is_not_a_directive() {
+        assert_eq!(aa::parse_line("dq (double)999999").unwrap(), Stmt::Data { width: 8, items: vec!["(double)999999".into()] });
+        assert_eq!(aa::parse_line("jmp far newmem").unwrap(), instr("jmp", "far newmem"));
+        assert_eq!(aa::parse_line("lock xadd [rax],ecx").unwrap(), instr("lock xadd", "[rax],ecx"));
+        assert_eq!(aa::parse_line("\"Mod.F::G\"+87:").unwrap(), Stmt::LabelDef("\"Mod.F::G\"+87".into()));
+    }
+
+    #[test]
+    fn lua_blocks_from_real_tables() {
+        let s = aa::parse("[ENABLE]\n{$LUA}\nwriteByte(\"infleben\",1)\n{$ASM}\n[DISABLE]\n{$lua}\nif syntaxcheck then return end\nlocal nc = getAddressList().getMemoryRecordByID(325)\nif (nc ~= nil) and nc.Active then nc.Active = false end\nif getAddressSafe(\"fly\") ~= nil then writeByte(\"fly\",2) end\n{$asm}\n");
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        let Stmt::Lua { parsed: Ok(p), .. } = &s.disable[0].stmt else { panic!("{:?}", s.disable) };
+        assert_eq!(p.len(), 4);
+        let u = lua::uses(p);
+        assert!(u.calls.contains(&".getMemoryRecordByID".to_string()));
+        assert_eq!(u.symbols, vec!["fly".to_string(), "fly".to_string()]);
+        assert!(lua::parse("for i=1,10 do end").is_err());
+    }
+
+    #[test]
+    fn aob_patterns() {
+        assert_eq!(aa::parse_aob("4C 8B ?? 33").unwrap(), vec![Some(0x4C), Some(0x8B), None, Some(0x33)]);
+        assert_eq!(aa::parse_aob("4C8B**33").unwrap(), vec![Some(0x4C), Some(0x8B), None, Some(0x33)]);
+        assert!(aa::parse_aob("4C ZZ").is_err());
+    }
+
+    #[test]
+    fn operand_symbols() {
+        use crate::aa::check::idents;
+        assert_eq!(idents("[rbp-27]"), vec!["rbp", "27"]);
+        assert_eq!(idents("AbioticFactor-Win64-Shipping.exe+10"), vec!["AbioticFactor-Win64-Shipping.exe", "10"]);
+        assert_eq!(idents("dword ptr [rsi+38],(float)100"), vec!["dword", "ptr", "rsi", "38", "100"]);
+    }
+}
