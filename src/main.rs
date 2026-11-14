@@ -38,6 +38,27 @@ fn main() -> eframe::Result {
         ue_view::headless_test(proc, &args[3..]);
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("--ue-resolve") {
+        let pid: i32 = args[2].parse().expect("pid");
+        let proc = mem::Process::open(pid).expect("open");
+        match ue_view::engine_for(proc) {
+            Ok(e) => {
+                for p in &args[3..] {
+                    println!("== {p}");
+                    match e.leaf_addr(p) {
+                        Ok(a) => println!("   addr {a:X}"),
+                        Err(err) => println!("   (not a leaf: {err})"),
+                    }
+                    println!("{}", e.list(p, "", 20).unwrap_or_else(|x| format!("   error: {x}")));
+                    if let Ok((ty, addr, offs)) = e.table_entry(p) {
+                        println!("   CE path now: {addr} +{} ({})", offs.join(","), ty.label());
+                    }
+                }
+            }
+            Err(err) => println!("load failed: {err}"),
+        }
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--ue-path") {
         let pid: i32 = args[2].parse().expect("pid");
         let proc = mem::Process::open(pid).expect("open");

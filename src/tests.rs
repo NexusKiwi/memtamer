@@ -197,6 +197,7 @@ alloc(newmem,$1000)
                 _ => ct::SaveKind::Group,
             },
             hotkeys: e.hotkeys.clone(),
+            ue_path: e.ue_path.as_deref(),
         })
         .collect();
     let xml = ct::to_xml(&save);
@@ -233,9 +234,10 @@ fn hotkeys_roundtrip_and_key_names() {
     assert_eq!(e[0].hotkeys.len(), 2);
     assert_eq!(e[0].hotkeys[0].keys, vec![17, 112]);
     assert_eq!(e[0].hotkeys[0].value.as_deref(), Some("100"));
-    let save = vec![ct::SaveEntry { desc: "HP", depth: 0, kind: ct::SaveKind::Value { ty: ValueType::F32, address: "1000", offsets: &[] }, hotkeys: e[0].hotkeys.clone() }];
+    let save = vec![ct::SaveEntry { desc: "HP", depth: 0, kind: ct::SaveKind::Value { ty: ValueType::F32, address: "1000", offsets: &[] }, hotkeys: e[0].hotkeys.clone(), ue_path: Some("Player character.Inv[ItemDataTable.RowName=PressureGauge].Count") }];
     let back = ct::parse(&ct::to_xml(&save)).unwrap();
     assert_eq!(back[0].hotkeys, e[0].hotkeys);
+    assert_eq!(back[0].ue_path.as_deref(), Some("Player character.Inv[ItemDataTable.RowName=PressureGauge].Count"));
 }
 
 #[test]

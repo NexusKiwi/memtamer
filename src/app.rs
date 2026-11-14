@@ -19,6 +19,16 @@ struct FreezeTarget {
     address: String,
     offsets: Vec<String>,
     bytes: Vec<u8>,
+    /// Name-based Unreal path, resolved fresh each tick (follows moved items).
+    ue: Option<(crate::ue_view::UeCtx, String)>,
+}
+
+/// Resolve an entry: name-based Unreal path if it has one, else CE address+offsets.
+fn resolve_any(proc: &Process, ue: Option<&crate::ue_view::UeCtx>, ue_path: Option<&String>, address: &str, offsets: &[String]) -> Result<u64, String> {
+    match ue_path {
+        Some(path) => ue.ok_or("Unreal data not loaded yet")?.leaf_addr(path),
+        None => ct::resolve(proc, address, offsets).map_err(|e| e.to_string()),
+    }
 }
 
 #[derive(Default)]
@@ -41,7 +51,8 @@ fn spawn_freezer(state: Arc<Mutex<FreezeState>>) {
             }
         };
         for t in targets {
-            if let Ok(a) = ct::resolve(&proc, &t.address, &t.offsets) {
+            let ue = t.ue.as_ref().map(|(c, p)| (c, p));
+            if let Ok(a) = resolve_any(&proc, ue.map(|u| u.0), ue.map(|u| u.1), &t.address, &t.offsets) {
                 let _ = proc.write(a, &t.bytes);
             }
         }
@@ -84,6 +95,8 @@ struct Entry {
     /// Verbatim XML for table entries we can't run, kept for saving.
     raw: Option<String>,
     hotkeys: Vec<Hotkey>,
+    /// Name-based Unreal path (with selectors like [ItemDataTable.RowName=X]).
+    ue_path: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -371,7 +384,7 @@ impl App {
     }
 
     fn add_entry(&mut self, desc: String, depth: usize, kind: EntryKind) {
-        self.entries.push(Entry { id: self.next_id, desc, depth, kind, frozen: false, edit: None, renaming: None, raw: None, hotkeys: Vec::new() });
+        self.entries.push(Entry { id: self.next_id, desc, depth, kind, frozen: false, edit: None, renaming: None, raw: None, hotkeys: Vec::new(), ue_path: None });
         self.next_id += 1;
     }
 
@@ -382,6 +395,7 @@ impl App {
                 for e in list {
                     let raw = e.raw.clone();
                     let hks: Vec<Hotkey> = e.hotkeys.iter().filter_map(Hotkey::from_ct).collect();
+                    let ue_path = e.ue_path.clone();
                     let kind = match e.kind {
                         Kind::Value(ty) => {
                             ok += 1;
@@ -400,6 +414,7 @@ impl App {
                     self.add_entry(e.desc, e.depth, kind);
                     let last = self.entries.last_mut().unwrap();
                     last.raw = raw;
+                    last.ue_path = ue_path;
                     if !hks.is_empty() && matches!(last.kind, EntryKind::Value { .. }) {
                         last.hotkeys = hks;
                         self.hk_dirty_since = Some(Instant::now());
@@ -783,6 +798,18 @@ impl App {
                 p
             }
         };
+        // Name-based entries also store their current concrete slot path, so
+        // Cheat Engine (which ignores memtamerUePath) still gets a working entry.
+        if let Some(ctx) = self.ue_ctx_if_needed() {
+            for e in &mut self.entries {
+                if let (Some(p), EntryKind::Value { address, offsets, .. }) = (&e.ue_path, &mut e.kind) {
+                    if let Ok((_, a, o)) = ctx.table_entry(p) {
+                        *address = a;
+                        *offsets = o;
+                    }
+                }
+            }
+        }
         let list: Vec<ct::SaveEntry> = self
             .entries
             .iter()
@@ -793,7 +820,13 @@ impl App {
                     (EntryKind::Group, _) => ct::SaveKind::Group,
                     (EntryKind::Note(_), None) => return None,
                 };
-                Some(ct::SaveEntry { desc: &e.desc, depth: e.depth, kind, hotkeys: e.hotkeys.iter().map(Hotkey::to_ct).collect() })
+                Some(ct::SaveEntry {
+                    desc: &e.desc,
+                    depth: e.depth,
+                    kind,
+                    hotkeys: e.hotkeys.iter().map(Hotkey::to_ct).collect(),
+                    ue_path: e.ue_path.as_deref(),
+                })
             })
             .collect();
         let n = list.len();
@@ -1043,7 +1076,17 @@ impl App {
         }
     }
 
+    /// Unreal context, but only loaded when some entry actually needs it.
+    fn ue_ctx_if_needed(&mut self) -> Option<crate::ue_view::UeCtx> {
+        if !self.entries.iter().any(|e| e.ue_path.is_some()) {
+            return None;
+        }
+        let p = self.proc.clone()?;
+        self.ue_view.engine(&p).ok()
+    }
+
     fn address_list(&mut self, ui: &mut egui::Ui) {
+        let uectx = self.ue_ctx_if_needed();
         let proc = self.proc.clone();
         let mut remove = None;
         let mut ptr_req: Option<(u64, ValueType, String)> = None;
@@ -1081,7 +1124,8 @@ impl App {
                     }
                     let EntryKind::Value { ty, address, offsets } = &e.kind else { unreachable!() };
                     let ty = *ty;
-                    let resolved = proc.as_ref().map(|p| ct::resolve(p, address, offsets));
+                    let up = e.ue_path.clone();
+                    let resolved = proc.as_ref().map(|p| resolve_any(p, uectx.as_ref(), up.as_ref(), address, offsets));
                     let (addr_txt, val_bytes) = match &resolved {
                         None => ("—".to_string(), None),
                         Some(Ok(a)) => {
@@ -1099,6 +1143,7 @@ impl App {
                             address: address.clone(),
                             offsets: offsets.clone(),
                             bytes: b[..ty.size()].to_vec(),
+                            ue: up.clone().and_then(|p| uectx.clone().map(|c| (c, p))),
                         });
                         crate::log!(
                             "Freeze {} '{}' @ {addr_txt} value={}",
@@ -1109,8 +1154,18 @@ impl App {
                         freeze_changes.push((e.id, if e.frozen { t } else { None }));
                     }
                     rename_cell(ui, &mut e.desc, &mut e.renaming, &indent, false);
-                    let shown = if offsets.is_empty() { addr_txt.clone() } else { format!("P→{addr_txt}") };
-                    ui.monospace(shown).on_hover_text(format!("{address}  offsets: {offsets:?}"));
+                    let shown = if up.is_some() {
+                        format!("🔗→{addr_txt}")
+                    } else if offsets.is_empty() {
+                        addr_txt.clone()
+                    } else {
+                        format!("P→{addr_txt}")
+                    };
+                    let hover = match &up {
+                        Some(p) => format!("Follows by name:\n{p}"),
+                        None => format!("{address}  offsets: {offsets:?}"),
+                    };
+                    ui.monospace(shown).on_hover_text(hover);
                     ui.label(ty.label());
 
                     // Value: click to edit, Enter to write.
@@ -1142,6 +1197,7 @@ impl App {
                                                     address: address.clone(),
                                                     offsets: offsets.clone(),
                                                     bytes,
+                                                    ue: up.clone().and_then(|p| uectx.clone().map(|c| (c, p))),
                                                 }),
                                             ));
                                         }
@@ -1323,6 +1379,7 @@ impl eframe::App for App {
                     self.status = format!("Added '{}' to the address list.", r.desc);
                     crate::log!("UE add '{}' {} {:?}", r.desc, r.address, r.offsets);
                     self.add_entry(r.desc, 0, EntryKind::Value { ty: r.ty, address: r.address, offsets: r.offsets });
+                    self.entries.last_mut().unwrap().ue_path = r.ue_path;
                 }
                 if let Some(s) = self.ue_view.status.take() {
                     self.status = s;
@@ -1484,6 +1541,10 @@ impl App {
                 Ok((ty, address, offsets)) => {
                     let desc = s("description");
                     self.add_entry(desc.clone(), 0, EntryKind::Value { ty, address: address.clone(), offsets: offsets.clone() });
+                    let path = s("path");
+                    if path.contains('=') {
+                        self.entries.last_mut().unwrap().ue_path = Some(path);
+                    }
                     self.status = format!("Agent added '{desc}' to the table.");
                     Ok(format!("Added '{desc}' ({}) = {address} offsets {}", ty.label(), offsets.join(",")))
                 }
@@ -1560,6 +1621,7 @@ impl App {
                 }
             }
             "table_list" => {
+                let uectx = self.ue_ctx_if_needed();
                 let proc = self.proc.clone();
                 let lines: Vec<String> = self
                     .entries
@@ -1569,7 +1631,7 @@ impl App {
                             let v = proc
                                 .as_ref()
                                 .and_then(|p| {
-                                    let a = ct::resolve(p, address, offsets).ok()?;
+                                    let a = resolve_any(p, uectx.as_ref(), e.ue_path.as_ref(), address, offsets).ok()?;
                                     let mut b = [0u8; 8];
                                     p.read(a, &mut b[..ty.size()]).ok()?;
                                     Some(ty.format(&b))
@@ -1709,10 +1771,12 @@ impl App {
         let e = &self.entries[ei];
         let EntryKind::Value { ty, address, offsets } = &e.kind else { return };
         let (ty, address, offsets) = (*ty, address.clone(), offsets.clone());
+        let up = e.ue_path.clone();
         let h = e.hotkeys[hi].clone();
         let desc = e.desc.clone();
         let id = e.id;
-        let addr = match ct::resolve(&proc, &address, &offsets) {
+        let uectx = if up.is_some() { self.ue_ctx_if_needed() } else { None };
+        let addr = match resolve_any(&proc, uectx.as_ref(), up.as_ref(), &address, &offsets) {
             Ok(a) => a,
             Err(err) => {
                 self.status = format!("Hotkey '{desc}': {err}");
@@ -1728,7 +1792,8 @@ impl App {
                 self.entries[ei].frozen = frozen;
                 let mut f = self.freeze.lock().unwrap();
                 if frozen && cur_ok {
-                    f.targets.insert(id, FreezeTarget { address, offsets, bytes: cur[..ty.size()].to_vec() });
+                    let ue = up.clone().and_then(|p| uectx.clone().map(|c| (c, p)));
+                    f.targets.insert(id, FreezeTarget { address, offsets, bytes: cur[..ty.size()].to_vec(), ue });
                 } else {
                     f.targets.remove(&id);
                 }

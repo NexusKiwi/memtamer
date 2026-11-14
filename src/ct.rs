@@ -29,6 +29,8 @@ pub struct CtEntry {
     /// verbatim on save so nothing from a downloaded table is lost.
     pub raw: Option<String>,
     pub hotkeys: Vec<CtHotkey>,
+    /// memtamer extension: name-based Unreal path (CE ignores unknown tags).
+    pub ue_path: Option<String>,
 }
 
 /// A Cheat Engine hotkey: action name, Windows virtual-key codes, optional values.
@@ -110,7 +112,8 @@ fn walk(src: &str, list: roxmltree::Node, depth: usize, out: &mut Vec<CtEntry>) 
         };
         let raw = matches!(kind, Kind::Script | Kind::Unsupported(_)).then(|| src[e.range()].to_string());
         let hotkeys = parse_hotkeys(e);
-        out.push(CtEntry { desc, kind, address, offsets, depth, raw, hotkeys });
+        let ue_path = Some(text_of(e, "memtamerUePath")).filter(|s| !s.is_empty());
+        out.push(CtEntry { desc, kind, address, offsets, depth, raw, hotkeys, ue_path });
         if let Some(kids) = child(e, "CheatEntries") {
             walk(src, kids, depth + 1, out);
         }
@@ -262,6 +265,7 @@ pub struct SaveEntry<'a> {
     pub depth: usize,
     pub kind: SaveKind<'a>,
     pub hotkeys: Vec<CtHotkey>,
+    pub ue_path: Option<&'a str>,
 }
 
 fn esc(s: &str) -> String {
@@ -310,6 +314,9 @@ fn write_level(list: &[SaveEntry], i: &mut usize, depth: usize, ind: usize, id: 
                         out.push_str(&format!("{pad}      <Offset>{}</Offset>\n", esc(o)));
                     }
                     out.push_str(&format!("{pad}    </Offsets>\n"));
+                }
+                if let Some(p) = e.ue_path {
+                    out.push_str(&format!("{pad}    <memtamerUePath>{}</memtamerUePath>\n", esc(p)));
                 }
             }
             SaveKind::Group => {

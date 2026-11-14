@@ -17,6 +17,8 @@ pub struct AddRequest {
     pub ty: ValueType,
     pub address: String,
     pub offsets: Vec<String>,
+    /// Set when the entry should follow an item by name.
+    pub ue_path: Option<String>,
 }
 
 #[derive(Clone)]
@@ -269,7 +271,7 @@ impl UeView {
                     .show(ui, |ui| {
                         if let Some(b) = base {
                             if let Some(c) = ctx.ue.obj_class(b) {
-                                self.node(ui, &ctx, b, c, &r.offs, false, r.label, 0);
+                                self.node(ui, &ctx, b, c, &r.offs, false, r.label, None, 0);
                             }
                         }
                     });
@@ -279,7 +281,7 @@ impl UeView {
 
     /// Show the properties of the object/struct at `base` with type `st`.
     #[allow(clippy::too_many_arguments)]
-    fn node(&mut self, ui: &mut egui::Ui, ctx: &Ctx, base: u64, st: u64, offs: &[u64], inline: bool, path: &str, depth: usize) {
+    fn node(&mut self, ui: &mut egui::Ui, ctx: &Ctx, base: u64, st: u64, offs: &[u64], inline: bool, path: &str, sel: Option<&str>, depth: usize) {
         if depth > 24 {
             ui.weak("(too deep)");
             return;
@@ -290,12 +292,13 @@ impl UeView {
         }
         for p in props.iter() {
             let co = child_offs(offs, inline, p.offset);
-            self.prop_row(ui, ctx, base + p.offset, p, &co, &format!("{path}.{}", p.name), &p.name, depth);
+            let csel = sel.map(|s| format!("{s}.{}", p.name));
+            self.prop_row(ui, ctx, base + p.offset, p, &co, &format!("{path}.{}", p.name), csel.as_deref(), &p.name, depth);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prop_row(&mut self, ui: &mut egui::Ui, ctx: &Ctx, loc: u64, p: &Prop, offs: &[u64], path: &str, label: &str, depth: usize) {
+    fn prop_row(&mut self, ui: &mut egui::Ui, ctx: &Ctx, loc: u64, p: &Prop, offs: &[u64], path: &str, sel: Option<&str>, label: &str, depth: usize) {
         let ue = ctx.ue.clone();
         let id = ui.make_persistent_id(path);
         let is_open = egui::collapsing_header::CollapsingState::load(ui.ctx(), id).is_some_and(|s| s.is_open());
@@ -318,14 +321,14 @@ impl UeView {
             let title = format!("{label}  →  {} '{}'", ue.class_name(ptr), ue.obj_name(ptr).unwrap_or_default());
             egui::CollapsingHeader::new(title).id_salt(path).show(ui, |ui| {
                 if let Some(c) = ue.obj_class(ptr) {
-                    self.node(ui, ctx, ptr, c, offs, false, path, depth + 1);
+                    self.node(ui, ctx, ptr, c, offs, false, path, sel, depth + 1);
                 }
             });
         } else if kind == "StructProperty" {
             let Some(inner) = ue.prop_extra(p) else { return };
             let sname = ue.obj_name(inner).unwrap_or_default();
             egui::CollapsingHeader::new(format!("{label}  ({sname})")).id_salt(path).show(ui, |ui| {
-                self.node(ui, ctx, loc, inner, offs, true, path, depth + 1);
+                self.node(ui, ctx, loc, inner, offs, true, path, sel, depth + 1);
             });
         } else if kind == "ArrayProperty" {
             let data = ue.proc.read_ptr(loc).unwrap_or(0);
@@ -359,8 +362,13 @@ impl UeView {
                     if inner.kind == "StructProperty" {
                         let Some(st) = ue.prop_extra(&inner) else { break };
                         let summary = self.summary(&ue, eloc, st);
+                        // Selector path: follow this element by its name (e.g. RowName), not its slot.
+                        let esel = match name_key_of(&ue, eloc, st) {
+                            Some((k, v)) => Some(format!("{}[{k}={v}]", sel.unwrap_or(path))),
+                            None => sel.map(|s| format!("{s}[{i}]")),
+                        };
                         egui::CollapsingHeader::new(format!("[{i}] {summary}")).id_salt(&epath).show(ui, |ui| {
-                            self.node(ui, ctx, eloc, st, &eo, true, &epath, depth + 1);
+                            self.node(ui, ctx, eloc, st, &eo, true, &epath, esel.as_deref(), depth + 1);
                         });
                     } else {
                         // Objects and primitives: treat the element slot like a field.
@@ -368,7 +376,8 @@ impl UeView {
                         el.offset = 0;
                         let mut eo2 = offs.to_vec();
                         eo2.push(i * es);
-                        self.prop_row(ui, ctx, eloc, &el, &eo2, &epath, &format!("[{i}]"), depth + 1);
+                        let esel = sel.map(|s| format!("{s}[{i}]"));
+                        self.prop_row(ui, ctx, eloc, &el, &eo2, &epath, esel.as_deref(), &format!("[{i}]"), depth + 1);
                     }
                 }
                 if num > shown {
@@ -394,11 +403,12 @@ impl UeView {
                         ty: ValueType::Byte,
                         address: ctx.addr_expr(),
                         offsets: offs.iter().map(|o| format!("{o:X}")).collect(),
+                        ue_path: None,
                     });
                 }
             });
         } else if let Some(ty) = value_type(p) {
-            self.value_row(ui, ctx, loc, ty, offs, path, label, kind);
+            self.value_row(ui, ctx, loc, ty, offs, path, sel, label, kind);
         } else {
             let shown = match kind {
                 "NameProperty" => ue.fname(loc).unwrap_or_default(),
@@ -454,7 +464,7 @@ impl UeView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn value_row(&mut self, ui: &mut egui::Ui, ctx: &Ctx, loc: u64, ty: ValueType, offs: &[u64], path: &str, label: &str, kind: &str) {
+    fn value_row(&mut self, ui: &mut egui::Ui, ctx: &Ctx, loc: u64, ty: ValueType, offs: &[u64], path: &str, sel: Option<&str>, label: &str, kind: &str) {
         let ue = &ctx.ue;
         let mut b = [0u8; 8];
         let cur = ue.proc.read(loc, &mut b[..ty.size()]).map(|_| ty.format(&b)).unwrap_or_else(|_| "??".into());
@@ -501,7 +511,21 @@ impl UeView {
                     ty,
                     address: ctx.addr_expr(),
                     offsets: offs.iter().map(|o| format!("{o:X}")).collect(),
+                    ue_path: None,
                 });
+            }
+            if let Some(sel) = sel {
+                if ui.small_button("🔗").on_hover_text(format!("Add to table, following the item by name:\n{sel}")).clicked() {
+                    // Name the entry after the item it follows, e.g. "PressureGauge CurrentStack".
+                    let item = sel.rsplit_once('=').map(|(_, r)| r.split(']').next().unwrap_or("")).unwrap_or("");
+                    self.adds.push(AddRequest {
+                        desc: format!("{item} {label}"),
+                        ty,
+                        address: ctx.addr_expr(),
+                        offsets: offs.iter().map(|o| format!("{o:X}")).collect(),
+                        ue_path: Some(sel.to_string()),
+                    });
+                }
             }
         });
     }
@@ -605,7 +629,14 @@ pub fn headless_test(proc: Process, clicks: &[String]) {
             continue;
         }
         let t = texts(&out);
-        let Some((txt, r)) = t.iter().find(|(s, _)| s.starts_with(c.as_str())) else {
+        // "BUTTON@Row": click the button text on the same line as a row label.
+        let target = if let Some((btn, row)) = c.split_once('@') {
+            let ry = t.iter().find(|(s, _)| s == row).map(|(_, r)| r.center().y);
+            ry.and_then(|y| t.iter().find(|(s, r)| s == btn && (r.center().y - y).abs() < 6.0)).cloned()
+        } else {
+            t.iter().find(|(s, _)| s.starts_with(c.as_str())).cloned()
+        };
+        let Some((txt, r)) = target.as_ref().map(|(a, b)| (a, b)) else {
             println!("!! no row starting with '{c}'. Visible rows:");
             for (s, r) in t.iter().take(400) {
                 if s.contains("Inventory") || r.min.y < 300.0 { println!("  y={:6.0} x={:4.0}  {s}", r.min.y, r.min.x); }
@@ -622,6 +653,9 @@ pub fn headless_test(proc: Process, clicks: &[String]) {
         for _ in 0..3 {
             out = frame(vec![], &mut view);
         }
+    }
+    for r in &view.adds {
+        println!("ADD REQUEST: desc='{}' ty={} addr={} offs={:?} ue_path={:?}", r.desc, r.ty.label(), r.address, r.offsets, r.ue_path);
     }
     let t = texts(&out);
     println!("--- {} text items visible; those near the last click:", t.len());
@@ -719,8 +753,81 @@ impl UeCtx {
         self.make_node(&el, data + i * es, eo)
     }
 
+    /// Split a path into segments, keeping dots inside [...] (selector keys
+    /// like [ItemDataTable.RowName=X] contain dots).
+    fn segments(path: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut depth = 0;
+        for c in path.chars() {
+            match c {
+                '[' => {
+                    depth += 1;
+                    cur.push(c);
+                }
+                ']' => {
+                    depth -= 1;
+                    cur.push(c);
+                }
+                '.' if depth == 0 => out.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
+            }
+        }
+        out.push(cur);
+        out.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    }
+
+    /// Look up a named field on an object/struct node.
+    fn step_field(&self, node: &UNode, name: &str) -> Result<UNode, String> {
+        let (base, st, offs, inline) = match node {
+            UNode::Obj { base, st, offs } => (*base, *st, offs.clone(), false),
+            UNode::Struct { base, st, offs } => (*base, *st, offs.clone(), true),
+            _ => return Err(format!("can't look up '{name}' inside a value/array")),
+        };
+        let p = self
+            .ue
+            .all_props(st)
+            .into_iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("no field '{name}' on {}", self.ue.obj_name(st).unwrap_or_default()))?;
+        let co = child_offs(&offs, inline, p.offset);
+        self.make_node(&p, base + p.offset, co)
+    }
+
+    /// Apply "[7]" or a selector "[Key.Path=Value]" to an array node. A selector
+    /// picks the first element whose sub-field reads as Value, so entries follow
+    /// an item when it moves to another slot.
+    fn apply_index(&self, node: &UNode, idx: &str) -> Result<UNode, String> {
+        let UNode::Array { loc, inner, offs } = node else {
+            return Err("index used on something that isn't an array".into());
+        };
+        if let Ok(i) = idx.trim().parse::<u64>() {
+            return self.element(*loc, inner, offs, i);
+        }
+        let (key, want) = idx.split_once('=').ok_or_else(|| format!("bad index '[{idx}]'"))?;
+        let (key, want) = (key.trim(), want.trim().trim_matches('"'));
+        for i in 0..self.array_len(*loc) {
+            let Ok(el) = self.element(*loc, inner, offs, i) else { continue };
+            let mut n = Ok(match &el {
+                UNode::Obj { base, st, offs } => UNode::Obj { base: *base, st: *st, offs: offs.clone() },
+                UNode::Struct { base, st, offs } => UNode::Struct { base: *base, st: *st, offs: offs.clone() },
+                _ => continue,
+            });
+            for k in key.split('.') {
+                n = n.and_then(|x| self.step_field(&x, k));
+            }
+            if let Ok(UNode::Leaf { loc, prop, .. }) = n {
+                if self.describe(&prop, loc).trim_matches('"') == want {
+                    return Ok(el);
+                }
+            }
+        }
+        Err(format!("no element with {key}={want} (item used up or moved out?)"))
+    }
+
     pub fn resolve(&self, path: &str) -> Result<UNode, String> {
-        let mut parts = path.split('.').map(str::trim).filter(|s| !s.is_empty());
+        let segs = Self::segments(path);
+        let mut parts = segs.iter().map(String::as_str);
         let root_name = parts.next().ok_or("empty path")?;
         let root = self
             .roots
@@ -731,42 +838,67 @@ impl UeCtx {
         let st = self.ue.obj_class(base).ok_or("root has no class")?;
         let mut node = UNode::Obj { base, st, offs: root.offs.clone() };
         for part in parts {
-            let (name, idx) = match part.split_once('[') {
-                Some((n, rest)) => (n.trim(), Some(rest.trim_end_matches(']').trim().parse::<u64>().map_err(|_| format!("bad index in '{part}'"))?)),
+            // "Name", "Name[i]", "Name[Key=Value]", or a bare "[i]" on an array node.
+            let (name, idx) = match part.find('[') {
+                Some(p) => (part[..p].trim(), Some(part[p + 1..].trim_end_matches(']'))),
                 None => (part, None),
             };
-            if name.is_empty() {
-                // "[7]" applied to an array node
-                let i = idx.ok_or("empty path segment")?;
-                node = match &node {
-                    UNode::Array { loc, inner, offs } => self.element(*loc, inner, offs, i)?,
-                    _ => return Err("index used on something that isn't an array".into()),
-                };
-                continue;
+            if !name.is_empty() {
+                node = self.step_field(&node, name)?;
             }
-            let (base, st, offs, inline) = match &node {
-                UNode::Obj { base, st, offs } => (*base, *st, offs.clone(), false),
-                UNode::Struct { base, st, offs } => (*base, *st, offs.clone(), true),
-                _ => return Err(format!("can't look up '{name}' inside a value/array")),
-            };
-            let p = self
-                .ue
-                .all_props(st)
-                .into_iter()
-                .find(|p| p.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| format!("no field '{name}' on {}", self.ue.obj_name(st).unwrap_or_default()))?;
-            let co = child_offs(&offs, inline, p.offset);
-            node = self.make_node(&p, base + p.offset, co)?;
-            if let Some(i) = idx {
-                node = match &node {
-                    UNode::Array { loc, inner, offs } => self.element(*loc, inner, offs, i)?,
-                    _ => return Err(format!("'{name}' is not an array")),
-                };
+            match idx {
+                Some(i) => node = self.apply_index(&node, i)?,
+                None if name.is_empty() => return Err("empty path segment".into()),
+                None => {}
             }
         }
         Ok(node)
     }
 
+    /// Address of the single value at `path` (used to resolve table entries).
+    pub fn leaf_addr(&self, path: &str) -> Result<u64, String> {
+        match self.resolve(path)? {
+            UNode::Leaf { loc, prop, .. } if prop.kind == "BoolProperty" => Ok(loc + self.ue.bool_info(&prop).0),
+            UNode::Leaf { loc, .. } => Ok(loc),
+            _ => Err(format!("{path} is not a single value")),
+        }
+    }
+
+    pub fn name_key(&self, base: u64, st: u64) -> Option<(String, String)> {
+        name_key_of(&self.ue, base, st)
+    }
+}
+
+/// For a struct array element: the sub-field that names it (e.g.
+/// "ItemDataTable.RowName") and its current value, for building selectors.
+pub fn name_key_of(ue: &Ue, base: u64, st: u64) -> Option<(String, String)> {
+    {
+        for p in ue.all_props(st) {
+            if p.kind == "NameProperty" {
+                if let Some(n) = ue.fname(base + p.offset).filter(|n| n != "None") {
+                    return Some((p.name.clone(), n));
+                }
+            }
+        }
+        for p in ue.all_props(st) {
+            if p.kind == "StructProperty" {
+                if let Some(inner) = ue.prop_extra(&p) {
+                    for q in ue.all_props(inner) {
+                        if q.kind == "NameProperty" {
+                            if let Some(n) = ue.fname(base + p.offset + q.offset).filter(|n| n != "None") {
+                                return Some((format!("{}.{}", p.name, q.name), n));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+}
+
+impl UeCtx {
     /// Human-readable value of a property stored at `loc`.
     pub fn describe(&self, p: &Prop, loc: u64) -> String {
         let ue = &self.ue;
@@ -983,4 +1115,10 @@ pub fn apply_write(proc: &Process, w: &WritePlan) -> anyhow::Result<()> {
             proc.write(w.addr, &[nb])
         }
     }
+}
+
+/// CLI/agent helper: load the Unreal data for a process outside the GUI.
+pub fn engine_for(proc: Process) -> Result<UeCtx, String> {
+    let l = load(proc)?;
+    Ok(UeCtx { ue: l.ue, gworld: l.gworld, roots: l.roots })
 }
