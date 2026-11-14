@@ -1,5 +1,5 @@
-//! Plain-text session log at ~/.local/state/memtamer/memtamer.log
-//! (previous session kept as memtamer.log.1).
+//! Plain-text session log in the state dir (Linux:
+//! ~/.local/state/memtamer/memtamer.log; previous session kept as .log.1).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -11,8 +11,7 @@ static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 static START: OnceLock<Instant> = OnceLock::new();
 
 pub fn path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".local/state/memtamer/memtamer.log")
+    crate::platform::state_dir().join("memtamer.log")
 }
 
 pub fn init() {

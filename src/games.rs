@@ -1,6 +1,6 @@
 //! Finding running Proton games, installed Steam games, and anti-cheat.
 
-use crate::mem::main_exe_name;
+use crate::platform;
 use std::fs;
 use std::path::PathBuf;
 
@@ -20,33 +20,17 @@ const NOISE: &[&str] = &[
     "beservice.exe", "beservice_x64.exe",
 ];
 
-fn env_var(pid: i32, key: &str) -> Option<String> {
-    let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let prefix = format!("{key}=");
-    raw.split(|&b| b == 0)
-        .map(String::from_utf8_lossy)
-        .find_map(|kv| kv.strip_prefix(&prefix).map(str::to_string))
-}
-
 pub fn running_games() -> Vec<GameProc> {
-    let uid = unsafe { libc::getuid() };
     let mut out = Vec::new();
-    let Ok(dir) = fs::read_dir("/proc") else { return out };
-    for e in dir.flatten() {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
-        use std::os::unix::fs::MetadataExt;
-        if e.metadata().map(|m| m.uid()).ok() != Some(uid) {
+    for p in platform::processes() {
+        if !p.mine {
             continue;
         }
-        let Some(exe) = main_exe_name(pid) else { continue };
+        let Some(exe) = p.exe else { continue };
         if NOISE.contains(&exe.to_ascii_lowercase().as_str()) {
             continue;
         }
-        let app_id = env_var(pid, "SteamAppId")
-            .or_else(|| env_var(pid, "STEAM_COMPAT_APP_ID"))
-            .and_then(|s| s.parse().ok())
-            .filter(|&id| id != 0);
-        out.push(GameProc { pid, exe, app_id });
+        out.push(GameProc { pid: p.pid, app_id: platform::process_app_id(p.pid), exe });
     }
     // Unreal games spawn a launcher stub plus the real "-Shipping" binary; show the real one first.
     out.sort_by_key(|g| (!g.exe.to_ascii_lowercase().contains("shipping"), g.pid));
@@ -60,11 +44,6 @@ pub struct SteamGame {
     pub install_dir: PathBuf,
 }
 
-fn steam_root() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".local/share/Steam")
-}
-
 fn vdf_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let pat = format!("\"{key}\"");
     text.lines().find_map(|l| {
@@ -75,7 +54,7 @@ fn vdf_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 }
 
 pub fn installed_games() -> Vec<SteamGame> {
-    let root = steam_root();
+    let root = platform::steam_root();
     let mut libs = vec![root.join("steamapps")];
     if let Ok(t) = fs::read_to_string(root.join("steamapps/libraryfolders.vdf")) {
         for l in t.lines() {
@@ -116,10 +95,5 @@ pub fn installed_games() -> Vec<SteamGame> {
 }
 
 pub fn launch(app_id: u32) -> std::io::Result<()> {
-    std::process::Command::new("steam")
-        .arg(format!("steam://rungameid/{app_id}"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
+    platform::launch_steam(app_id)
 }

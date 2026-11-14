@@ -2,23 +2,16 @@
 //!
 //! `memtamer --mcp` is a stdio MCP server that an agent (Claude Code etc.)
 //! launches. It has no memory access itself: every tool call is forwarded as
-//! one JSON line over a private Unix socket to the running memtamer window,
+//! one JSON line over a private local channel (Unix socket / named pipe) to
+//! the running memtamer window,
 //! which executes it on the UI thread (through the anti-cheat guard, with
 //! write approval), so the user sees everything the agent does.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use crate::platform::{self, IpcStream};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-
-pub fn socket_path() -> PathBuf {
-    match std::env::var("XDG_RUNTIME_DIR") {
-        Ok(d) if !d.is_empty() => PathBuf::from(d).join("memtamer.sock"),
-        _ => PathBuf::from(format!("/tmp/memtamer-{}.sock", unsafe { libc::getuid() })),
-    }
-}
 
 /// A tool call waiting for the UI thread.
 pub struct Request {
@@ -30,39 +23,42 @@ pub struct Request {
 /// GUI side: accept connections on the socket and forward requests.
 /// `wake` is called so the (possibly idle) UI repaints and handles them.
 pub fn start_server(wake: Arc<Mutex<Option<eframe::egui::Context>>>) -> Option<Receiver<Request>> {
-    let path = socket_path();
-    // A live socket means another memtamer window owns agent access.
-    if UnixStream::connect(&path).is_ok() {
-        crate::log!("agent: another memtamer instance already serves {}", path.display());
+    let name = platform::ipc_name();
+    // A live endpoint means another memtamer window owns agent access.
+    if platform::ipc_live() {
+        crate::log!("agent: another memtamer instance already serves {name}");
         return None;
     }
-    let _ = std::fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
+    let listener = match platform::ipc_bind() {
         Ok(l) => l,
         Err(e) => {
-            crate::log!("agent: can't bind {}: {e}", path.display());
+            crate::log!("agent: can't bind {name}: {e}");
             return None;
         }
     };
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     let (tx, rx) = mpsc::channel::<Request>();
     std::thread::spawn(move || {
-        for conn in listener.incoming().flatten() {
+        while let Ok(conn) = listener.accept() {
             let tx = tx.clone();
             let wake = wake.clone();
             std::thread::spawn(move || serve_conn(conn, tx, wake));
         }
     });
-    crate::log!("agent: listening on {}", path.display());
+    crate::log!("agent: listening on {name}");
     Some(rx)
 }
 
-fn serve_conn(conn: UnixStream, tx: Sender<Request>, wake: Arc<Mutex<Option<eframe::egui::Context>>>) {
-    let Ok(mut out) = conn.try_clone() else { return };
-    for line in BufReader::new(conn).lines() {
-        let Ok(line) = line else { break };
-        let reply = match serde_json::from_str::<Value>(&line) {
+fn serve_conn(conn: IpcStream, tx: Sender<Request>, wake: Arc<Mutex<Option<eframe::egui::Context>>>) {
+    // One stream for both directions (named pipes can't be cloned like sockets).
+    let mut rd = BufReader::new(conn);
+    loop {
+        let mut line = String::new();
+        match rd.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = line.trim_end();
+        let reply = match serde_json::from_str::<Value>(line) {
             Ok(v) => {
                 let (rtx, rrx) = mpsc::channel();
                 let req = Request {
@@ -85,7 +81,8 @@ fn serve_conn(conn: UnixStream, tx: Sender<Request>, wake: Arc<Mutex<Option<efra
             Ok(t) => json!({"ok": true, "text": t}),
             Err(t) => json!({"ok": false, "text": t}),
         };
-        if writeln!(out, "{msg}").is_err() {
+        let out = rd.get_mut();
+        if writeln!(out, "{msg}").and_then(|_| out.flush()).is_err() {
             break;
         }
     }
@@ -134,9 +131,9 @@ pub fn tool_list() -> Value {
 }
 
 fn call_gui(tool: &str, args: &Value) -> Result<String, String> {
-    let mut s = UnixStream::connect(socket_path())
+    let mut s = platform::ipc_connect()
         .map_err(|_| "memtamer isn't running. Ask the user to open memtamer (and attach to their game).".to_string())?;
-    writeln!(s, "{}", json!({"tool": tool, "args": args})).map_err(|e| e.to_string())?;
+    writeln!(s, "{}", json!({"tool": tool, "args": args})).and_then(|_| s.flush()).map_err(|e| e.to_string())?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&line).map_err(|_| "memtamer closed the connection".to_string())?;

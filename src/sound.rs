@@ -1,5 +1,5 @@
-//! Hotkey feedback: short generated tones (played with pw-play/paplay) and
-//! optional desktop notifications.
+//! Hotkey feedback: short generated tones and optional desktop
+//! notifications (played/shown by the platform backend).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -59,8 +59,7 @@ pub fn wav(c: Cue) -> Vec<u8> {
 }
 
 fn sound_dir() -> PathBuf {
-    let base = std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
-    base.join("memtamer-sounds")
+    crate::platform::runtime_dir().join("memtamer-sounds")
 }
 
 /// Write the cue files once per run.
@@ -86,39 +85,9 @@ pub fn play(c: Cue) {
         Cue::Blip => 2,
         Cue::Error => 3,
     }];
-    let path = path.clone();
-    // Fire and forget; reap the child on a thread so no zombies pile up.
-    std::thread::spawn(move || {
-        for player in ["pw-play", "paplay"] {
-            if let Ok(mut child) = std::process::Command::new(player)
-                .arg(&path)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                let _ = child.wait();
-                return;
-            }
-        }
-    });
+    crate::platform::play_wav(path.clone());
 }
 
-/// Desktop notification via org.freedesktop.Notifications (replaces the
-/// previous memtamer popup so rapid presses don't stack up).
 pub fn notify(summary: String, body: String) {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static LAST: AtomicU32 = AtomicU32::new(0);
-    std::thread::spawn(move || {
-        let Ok(conn) = zbus::blocking::Connection::session() else { return };
-        let Ok(p) = zbus::blocking::Proxy::new(&conn, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications") else {
-            return;
-        };
-        let hints: std::collections::HashMap<&str, zbus::zvariant::Value> =
-            std::collections::HashMap::from([("transient", zbus::zvariant::Value::from(true))]);
-        let actions: Vec<&str> = vec![];
-        let r: zbus::Result<u32> = p.call("Notify", &("memtamer", LAST.load(Ordering::Relaxed), "input-keyboard", summary.as_str(), body.as_str(), actions, hints, 2000i32));
-        if let Ok(id) = r {
-            LAST.store(id, Ordering::Relaxed);
-        }
-    });
+    crate::platform::notify(summary, body);
 }

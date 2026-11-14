@@ -258,7 +258,7 @@ pub struct App {
 }
 
 fn settings_path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/memtamer/settings")
+    crate::platform::config_dir().join("settings")
 }
 
 fn load_setting(key: &str, default: bool) -> bool {
@@ -792,7 +792,7 @@ impl App {
         let path = match (&self.table_path, ask) {
             (Some(p), false) => p.clone(),
             _ => {
-                let dir = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Documents");
+                let dir = crate::platform::documents_dir();
                 let Some(p) = rfd::FileDialog::new()
                     .add_filter("Cheat Engine table", &["CT"])
                     .set_directory(dir)
@@ -880,7 +880,7 @@ impl App {
     }
 
     fn save_ptr_list(&mut self) {
-        let dir = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Documents");
+        let dir = crate::platform::documents_dir();
         let Some(path) = rfd::FileDialog::new()
             .add_filter("memtamer pointer list", &["ptrs"])
             .set_directory(dir)

@@ -8,6 +8,7 @@ mod hotkeys;
 mod log;
 mod mem;
 mod perms;
+mod platform;
 mod ptrscan;
 mod scan;
 mod sound;

@@ -1,8 +1,9 @@
-//! Raw access to another process's memory via process_vm_readv/writev.
-//! Works for any process owned by the same user while kernel.yama.ptrace_scope = 0.
+//! Access to another process's memory. The OS-specific calls live in
+//! `platform` (process_vm_readv on Linux, ReadProcessMemory on Windows); this
+//! file adds the anti-cheat gate, module cache and pointer-size detection.
 
+use crate::platform::{self, OsHandle};
 use anyhow::{bail, Result};
-use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,13 +37,14 @@ pub struct Process {
     pub pid: i32,
     pub ptr: PtrSize,
     mods: ModCache,
+    os: Arc<OsHandle>,
 }
 
 impl Process {
     /// Metadata-only handle: may read /proc/<pid>/maps but never memory.
     /// Used by the anti-cheat guard before deciding whether to open.
     pub fn inspect(pid: i32) -> Self {
-        Process { pid, ptr: PtrSize::P64, mods: Default::default() }
+        Process { pid, ptr: PtrSize::P64, mods: Default::default(), os: Arc::new(platform::inspect_handle(pid)) }
     }
 
     /// Open a process for memory access. The anti-cheat guard runs first,
@@ -55,6 +57,7 @@ impl Process {
             bail!("refusing to attach: {r}");
         }
         let mut p = Process::inspect(pid);
+        p.os = Arc::new(platform::open_handle(pid)?);
         // Probe that we can actually read it.
         let regions = p.regions()?;
         let first = regions.iter().find(|r| r.readable);
@@ -69,47 +72,18 @@ impl Process {
     }
 
     pub fn alive(&self) -> bool {
-        fs::metadata(format!("/proc/{}", self.pid)).is_ok()
+        platform::alive(self.pid, &self.os)
     }
 
     pub fn regions(&self) -> Result<Vec<Region>> {
-        let text = fs::read_to_string(format!("/proc/{}/maps", self.pid))?;
-        let mut out = Vec::new();
-        for line in text.lines() {
-            // start-end perms offset dev inode path
-            let mut it = line.splitn(6, ' ');
-            let range = it.next().unwrap_or("");
-            let perms = it.next().unwrap_or("");
-            let offset = it.next().unwrap_or("0");
-            let _dev = it.next();
-            let _inode = it.next();
-            let path = it.next().unwrap_or("").trim().to_string();
-            let Some((s, e)) = range.split_once('-') else { continue };
-            let (Ok(start), Ok(end)) = (u64::from_str_radix(s, 16), u64::from_str_radix(e, 16)) else {
-                continue;
-            };
-            let pb = perms.as_bytes();
-            out.push(Region {
-                start,
-                end,
-                readable: pb.first() == Some(&b'r'),
-                writable: pb.get(1) == Some(&b'w'),
-                executable: pb.get(2) == Some(&b'x'),
-                offset: u64::from_str_radix(offset, 16).unwrap_or(0),
-                path,
-            });
-        }
-        Ok(out)
+        platform::regions(self.pid, &self.os)
     }
 
     pub fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         if crate::guard::locked() {
             bail!("anti-cheat lockdown");
         }
-        let local = libc::iovec { iov_base: buf.as_mut_ptr() as *mut _, iov_len: buf.len() };
-        let remote = libc::iovec { iov_base: addr as *mut _, iov_len: buf.len() };
-        let n = unsafe { libc::process_vm_readv(self.pid, &local, 1, &remote, 1, 0) };
-        if n < 0 || n as usize != buf.len() {
+        if !platform::read_mem(self.pid, &self.os, addr, buf) {
             bail!("read failed at {addr:#x}");
         }
         Ok(())
@@ -119,18 +93,7 @@ impl Process {
         if crate::guard::locked() {
             bail!("anti-cheat lockdown");
         }
-        let local = libc::iovec { iov_base: buf.as_ptr() as *mut _, iov_len: buf.len() };
-        let remote = libc::iovec { iov_base: addr as *mut _, iov_len: buf.len() };
-        let n = unsafe { libc::process_vm_writev(self.pid, &local, 1, &remote, 1, 0) };
-        if n >= 0 && n as usize == buf.len() {
-            return Ok(());
-        }
-        // Read-only pages (e.g. code) refuse process_vm_writev; /proc/pid/mem
-        // bypasses page protection for ptrace-capable callers.
-        use std::os::unix::fs::FileExt;
-        let f = fs::OpenOptions::new().write(true).open(format!("/proc/{}/mem", self.pid))?;
-        f.write_all_at(buf, addr)?;
-        Ok(())
+        platform::write_mem(self.pid, &self.os, addr, buf)
     }
 
     pub fn read_ptr(&self, addr: u64) -> Result<u64> {
@@ -171,19 +134,9 @@ impl Process {
         r
     }
 
-    /// Path-suffixes of all mapped .exe/.dll files, for UI and anti-cheat checks.
+    /// Loaded .exe/.dll modules as (file name, base address).
     pub fn modules(&self) -> Vec<(String, u64)> {
-        let mut seen = std::collections::BTreeMap::new();
-        if let Ok(rs) = self.regions() {
-            for r in rs {
-                let lower = r.path.to_ascii_lowercase();
-                if r.offset == 0 && (lower.ends_with(".exe") || lower.ends_with(".dll")) {
-                    let file = r.path.rsplit('/').next().unwrap_or("").to_string();
-                    seen.entry(file).and_modify(|b: &mut u64| *b = (*b).min(r.start)).or_insert(r.start);
-                }
-            }
-        }
-        seen.into_iter().collect()
+        platform::modules(self.pid, &self.os)
     }
 
     /// Detect 32- vs 64-bit game from the main executable's PE header.
@@ -206,11 +159,4 @@ impl Process {
     }
 }
 
-/// The Windows executable a wine process is running, taken from its cmdline.
-pub fn main_exe_name(pid: i32) -> Option<String> {
-    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let arg0 = raw.split(|&b| b == 0).next()?;
-    let s = String::from_utf8_lossy(arg0).replace('\\', "/");
-    let file = s.rsplit('/').next()?.to_string();
-    file.to_ascii_lowercase().ends_with(".exe").then_some(file)
-}
+pub use platform::main_exe_name;

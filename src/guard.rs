@@ -1,14 +1,15 @@
 //! Anti-cheat guard. Hard rule: memtamer never touches process memory while
 //! any anti-cheat is running anywhere on the system.
 //!
-//! - Checks use only /proc metadata (maps, comm, cmdline) and the filesystem,
+//! - Checks use only process metadata (Linux: /proc maps, comm, cmdline;
+//!   Windows: process/module lists, drivers, services) and the filesystem,
 //!   never process memory, so a protected process is not touched to decide.
 //! - A background watchdog sets a global LOCKDOWN flag; `mem::Process::read`
 //!   and `write` refuse while it is set, so scans, freezes, the UI and any
 //!   future agent/MCP access all stop at once.
 //! - Fail closed: if a target can't be inspected, it is treated as protected.
 
-use crate::mem::{main_exe_name, Process};
+use crate::platform;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,26 +60,23 @@ pub fn reason() -> String {
 
 /// Check one target process. Err(reason) means do not touch it.
 pub fn check_pid(pid: i32) -> Result<(), String> {
-    let p = Process::inspect(pid);
-    let regions = p.regions().map_err(|e| format!("can't inspect pid {pid} ({e}); refusing to be safe"))?;
-    for r in &regions {
-        if let Some(n) = hit(&r.path) {
+    let paths = platform::module_paths(pid).map_err(|e| format!("can't inspect pid {pid} ({e}); refusing to be safe"))?;
+    for p in &paths {
+        if let Some(n) = hit(p) {
             return Err(format!("{n} is loaded in this game"));
         }
     }
     // Anti-cheat files next to the game exe (EAC/BE can load after startup).
-    if let Some(exe) = main_exe_name(pid) {
-        if let Some(r) = regions.iter().find(|r| r.path.ends_with(&exe)) {
-            let mut dir = PathBuf::from(&r.path);
-            for _ in 0..4 {
-                if !dir.pop() || dir.ends_with("common") || dir.join("steamapps").exists() {
-                    break;
-                }
-                if let Ok(rd) = fs::read_dir(&dir) {
-                    for e in rd.flatten() {
-                        if let Some(n) = hit(&e.file_name().to_string_lossy()) {
-                            return Err(format!("{n} ships with this game"));
-                        }
+    if let Some(exe) = platform::exe_path(pid) {
+        let mut dir = PathBuf::from(&exe);
+        for _ in 0..4 {
+            if !dir.pop() || dir.ends_with("common") || dir.join("steamapps").exists() {
+                break;
+            }
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    if let Some(n) = hit(&e.file_name().to_string_lossy()) {
+                        return Err(format!("{n} ships with this game"));
                     }
                 }
             }
@@ -87,27 +85,32 @@ pub fn check_pid(pid: i32) -> Result<(), String> {
     Ok(())
 }
 
-/// Look at every process on the system (all users) for anti-cheat.
+/// Look at every process on the system (all users) for anti-cheat, plus
+/// OS-level signals (Windows kernel drivers and services).
 pub fn check_system() -> Result<(), String> {
-    let dir = fs::read_dir("/proc").map_err(|e| format!("can't read /proc: {e}"))?;
-    for e in dir.flatten() {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
-        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-        if let Some(n) = hit(comm.trim()) {
-            return Err(format!("{n} is running (process '{}', pid {pid})", comm.trim()));
+    for s in platform::system_signals() {
+        if let Some(n) = hit(&s) {
+            return Err(format!("{n} is installed and active ({s})"));
         }
-        if let Some(exe) = main_exe_name(pid) {
-            if let Some(n) = hit(&exe) {
-                return Err(format!("{n} is running ({exe}, pid {pid})"));
+    }
+    let procs = platform::processes();
+    if procs.is_empty() {
+        return Err("can't list processes; refusing to be safe".into());
+    }
+    for p in procs {
+        if let Some(n) = hit(&p.name) {
+            return Err(format!("{n} is running (process '{}', pid {})", p.name, p.pid));
+        }
+        if let Some(exe) = &p.exe {
+            if let Some(n) = hit(exe) {
+                return Err(format!("{n} is running ({exe}, pid {})", p.pid));
             }
             // Any Windows game with an anti-cheat module loaded locks everything,
             // not just when we're attached to that particular game.
-            use std::os::unix::fs::MetadataExt;
-            let mine = e.metadata().map(|m| m.uid()).ok() == Some(unsafe { libc::getuid() });
-            if mine {
-                if let Ok(regions) = Process::inspect(pid).regions() {
-                    if let Some(n) = regions.iter().find_map(|r| hit(&r.path)) {
-                        return Err(format!("{n} is loaded in {exe} (pid {pid})"));
+            if p.mine {
+                if let Ok(paths) = platform::module_paths(p.pid) {
+                    if let Some(n) = paths.iter().find_map(|m| hit(m)) {
+                        return Err(format!("{n} is loaded in {exe} (pid {})", p.pid));
                     }
                 }
             }
