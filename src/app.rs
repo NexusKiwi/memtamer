@@ -199,6 +199,10 @@ struct ScanJob {
 }
 
 pub struct App {
+    /// Windows: attaching was refused because the game runs as administrator.
+    need_admin: Option<i32>,
+    /// `--attach <pid>` (after restarting as administrator): attach once it shows up.
+    pending_attach: Option<i32>,
     // processes
     running: Vec<GameProc>,
     installed: Vec<SteamGame>,
@@ -297,6 +301,8 @@ impl App {
         spawn_freezer(freeze.clone());
         let mut app = App {
             running: games::running_games(),
+            need_admin: None,
+            pending_attach: std::env::args().skip_while(|a| a != "--attach").nth(1).and_then(|p| p.parse().ok()),
             installed: games::installed_games(),
             last_refresh: Instant::now(),
             launch_pick: None,
@@ -384,10 +390,13 @@ impl App {
                 crate::log!("attach pid={} exe={} app_id={:?} ptr={:?} modules={}", g.pid, g.exe, g.app_id, p.ptr, p.modules().len());
                 self.freeze.lock().unwrap().proc = Some(p.clone());
                 self.proc = Some(p);
+                self.need_admin = None;
                 self.last_ac_check = Instant::now();
             }
             Err(e) => {
-                let hint = if self.access != crate::perms::Access::Ok { " — see the permission notice at the top." } else { "" };
+                let denied = cfg!(windows) && e.to_string().contains("access denied") && !crate::platform::is_elevated();
+                self.need_admin = denied.then_some(g.pid);
+                let hint = if denied || self.access != crate::perms::Access::Ok { " — see the notice at the top." } else { "" };
                 self.status = format!("Attach failed: {e}{hint}");
             }
         }
@@ -596,6 +605,12 @@ impl App {
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
+        if let Some(pid) = self.pending_attach.take() {
+            match self.running.iter().find(|g| g.pid == pid).cloned() {
+                Some(g) => self.attach(&g),
+                None => self.status = format!("The game (pid {pid}) is no longer running."),
+            }
+        }
         if self.last_refresh.elapsed() > Duration::from_secs(2) {
             self.running = games::running_games();
             self.last_refresh = Instant::now();
@@ -1518,6 +1533,28 @@ impl eframe::App for App {
                         format!("⛔ Anti-cheat lockdown — memory access disabled. {}", crate::guard::reason()),
                     );
                 });
+            }
+            if let Some(pid) = self.need_admin {
+                let mut restart = false;
+                egui::Frame::new().fill(Color32::from_rgb(110, 80, 10)).inner_margin(6.0).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(Color32::WHITE, "🛡 This game runs as administrator, so memtamer needs to as well.");
+                        restart = ui.button("Restart memtamer as administrator").clicked();
+                        if ui.small_button("✖").clicked() {
+                            self.need_admin = None;
+                        }
+                    });
+                });
+                if restart {
+                    match crate::platform::relaunch_elevated(&format!("--attach {pid}")) {
+                        Ok(()) => {
+                            crate::log!("relaunching elevated to attach pid {pid}");
+                            self.detach();
+                            std::process::exit(0);
+                        }
+                        Err(e) => self.status = e.to_string(),
+                    }
+                }
             }
             if self.access != crate::perms::Access::Ok {
                 let mut grant = false;

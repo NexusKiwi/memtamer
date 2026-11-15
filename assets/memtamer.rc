@@ -1,0 +1,27 @@
+// Windows resources: exe icon + version info (shown in Explorer / file Properties).
+// Compiled into memtamer.res (committed) with:
+//   python3 -m ziglang rc /fo assets/memtamer.res assets/memtamer.rc
+1 ICON "memtamer.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "memtamer game trainer"
+      VALUE "ProductName", "memtamer"
+      VALUE "FileVersion", "0.2.0"
+      VALUE "ProductVersion", "0.2.0"
+      VALUE "OriginalFilename", "memtamer.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

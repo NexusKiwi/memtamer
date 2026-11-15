@@ -589,7 +589,107 @@ pub fn play_wav(path: PathBuf) {
 
 /// No desktop toast on Windows yet (needs an installed app identity);
 /// hotkeys still give sound cues.
-pub fn notify(_summary: String, _body: String) {}
+/// Short desktop notification (hotkey feedback). Uses a tray-icon balloon,
+/// which Windows 10/11 shows as a toast. The tray icon is removed again a
+/// few seconds after the last notification.
+pub fn notify(summary: String, body: String) {
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{Sender, channel};
+    static TX: OnceLock<Mutex<Sender<(String, String)>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = channel::<(String, String)>();
+        std::thread::spawn(move || notifier_thread(rx));
+        Mutex::new(tx)
+    });
+    let _ = tx.lock().unwrap().send((summary, body));
+}
+
+fn copy_wide(dst: &mut [u16], s: &str) {
+    let w: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
+    dst[..w.len()].copy_from_slice(&w);
+    dst[w.len()] = 0;
+}
+
+fn notifier_thread(rx: Receiver<(String, String)>) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{NIF_ICON, NIF_INFO, NIF_REALTIME, NIF_TIP, NIIF_NOSOUND, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
+    unsafe {
+        // A message-only window to own the tray icon.
+        let class = wide("STATIC");
+        let hwnd = CreateWindowExW(0, class.as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), null_mut(), null());
+        if hwnd.is_null() {
+            return;
+        }
+        let hinst = GetModuleHandleW(null());
+        // Resource id 1 = the app icon from assets/memtamer.rc.
+        let small = GetSystemMetrics(SM_CXSMICON);
+        let icon = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, small, small, 0) as HICON;
+        let big = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 64, 64, 0) as HICON;
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.hIcon = icon;
+        nid.hBalloonIcon = big;
+        copy_wide(&mut nid.szTip, "memtamer");
+        let mut shown = false;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(8)) {
+                Ok((title, body)) => {
+                    nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO | NIF_REALTIME;
+                    copy_wide(&mut nid.szInfoTitle, &title);
+                    copy_wide(&mut nid.szInfo, if body.is_empty() { " " } else { &body });
+                    // Our own sound cue plays separately; keep the balloon silent.
+                    nid.dwInfoFlags = NIIF_NOSOUND | if big.is_null() { 0 } else { NIIF_USER };
+                    let op = if shown { NIM_MODIFY } else { NIM_ADD };
+                    shown = Shell_NotifyIconW(op, &nid) != 0 || shown;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if shown {
+                        Shell_NotifyIconW(NIM_DELETE, &nid);
+                        shown = false;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if shown {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ elevation
+
+/// True when memtamer runs as administrator (elevated token).
+pub fn is_elevated() -> bool {
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    unsafe {
+        let mut tok: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return false;
+        }
+        let mut el: TOKEN_ELEVATION = zeroed();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(tok, TokenElevation, &mut el as *mut _ as *mut c_void, size_of::<TOKEN_ELEVATION>() as u32, &mut len) != 0;
+        CloseHandle(tok);
+        ok && el.TokenIsElevated != 0
+    }
+}
+
+/// Start a new elevated copy of memtamer with `args` (shows the UAC prompt).
+/// The caller should exit once this returns Ok.
+pub fn relaunch_elevated(args: &str) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let (verb, file, params) = (wide("runas"), wide(&exe), wide(args));
+    let r = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), null(), SW_SHOWNORMAL) } as isize;
+    if r <= 32 {
+        bail!(if r == ERROR_CANCELLED as isize || r == 5 { "the administrator prompt was cancelled".to_string() } else { format!("couldn't restart as administrator (code {r})") });
+    }
+    Ok(())
+}
 
 // ------------------------------------------------------------------ hotkeys
 

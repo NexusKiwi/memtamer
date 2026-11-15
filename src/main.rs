@@ -233,6 +233,12 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("--notify-test") {
+        // Shows one desktop notification (checks the platform's notifier).
+        platform::notify("memtamer".into(), "Notifications work ✔".into());
+        std::thread::sleep(std::time::Duration::from_secs(12));
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--ue") {
         cli_ue(&args[2..]);
         return Ok(());
@@ -249,7 +255,8 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])
             .with_app_id("memtamer")
-            .with_title("memtamer"),
+            .with_icon(eframe::egui::IconData { rgba: include_bytes!("../assets/icon-64.rgba").to_vec(), width: 64, height: 64 })
+            .with_title(if platform::is_elevated() { "memtamer (administrator)" } else { "memtamer" }),
         ..Default::default()
     };
     eframe::run_native("memtamer", options, Box::new(|_cc| Ok(Box::new(app::App::new()))))

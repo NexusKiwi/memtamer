@@ -264,6 +264,15 @@ pub fn play_wav(path: PathBuf) {
 
 /// Desktop notification via org.freedesktop.Notifications (replaces the
 /// previous memtamer popup so rapid presses don't stack up).
+/// Linux uses ptrace permissions (see perms.rs) instead of elevation.
+pub fn is_elevated() -> bool {
+    false
+}
+
+pub fn relaunch_elevated(_args: &str) -> Result<()> {
+    anyhow::bail!("not needed on Linux")
+}
+
 pub fn notify(summary: String, body: String) {
     use std::sync::atomic::{AtomicU32, Ordering};
     static LAST: AtomicU32 = AtomicU32::new(0);
