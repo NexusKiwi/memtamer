@@ -21,7 +21,11 @@ It attaches to a running game, or launches a Steam game and attaches to it, with
 - **Pointer scanner.** Pointer map plus a backwards search, with rescans that survive a game restart.
 - **Unreal Engine object reader (UE 4.23+ / 5.x).** Finds FNamePool, FUObjectArray and GWorld
   by their structure. A live object browser lets you open the player, inventory and game state
-  by name. Any field can be added to the table as a restart-proof pointer path from GWorld.
+  by name, including arrays, maps (TMap) and sets (TSet). Map entries are labelled by their key
+  (skill names, enum names like `Head`) and the 🔗 button adds a table entry that follows an entry
+  by its key, e.g. `SkillLevelMap[Key.RowName=Strength].Value`. Map keys and set entries are
+  read-only, because changing them without rehashing would break the game's lookups.
+  Any field can be added to the table as a restart-proof pointer path from GWorld.
 - **AI agent access (MCP).** `memtamer --mcp` is a stdio MCP server that forwards tool calls
   to the open memtamer window over a private channel (a Unix socket on Linux, a local named
   pipe on Windows). The tools cover status, attaching, Unreal search, listing, reading and

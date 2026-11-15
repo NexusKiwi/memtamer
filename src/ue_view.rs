@@ -95,6 +95,68 @@ fn is_object(kind: &str) -> bool {
     matches!(kind, "ObjectProperty" | "ObjectPtrProperty" | "ClassProperty" | "ClassPtrProperty")
 }
 
+fn is_container(kind: &str) -> bool {
+    matches!(kind, "MapProperty" | "SetProperty")
+}
+
+/// Short type name for headers: struct name, "Int", "Object", ...
+fn type_name(ue: &Ue, p: &Prop) -> String {
+    if p.kind == "StructProperty" {
+        ue.prop_extra(p).and_then(|s| ue.obj_name(s)).unwrap_or_default()
+    } else {
+        p.kind.trim_end_matches("Property").to_string()
+    }
+}
+
+/// One-line text for a map key / set element at `loc`, used as its label
+/// and for `[Key]` lookups: the naming field of a struct, an object's name,
+/// or the plain value.
+pub fn key_text(ue: &Ue, p: &Prop, loc: u64) -> String {
+    let k = p.kind.as_str();
+    if is_object(k) {
+        return match ue.proc.read_ptr(loc).unwrap_or(0) {
+            0 => "null".into(),
+            ptr => ue.obj_name(ptr).unwrap_or_default(),
+        };
+    }
+    match k {
+        "StructProperty" => ue.prop_extra(p).and_then(|st| name_key_of(ue, loc, st)).map(|(_, v)| v).unwrap_or_else(|| format!("@{loc:X}")),
+        "NameProperty" => ue.fname(loc).unwrap_or_default(),
+        "StrProperty" => ue.fstring(loc).unwrap_or_default(),
+        "BoolProperty" => {
+            let (bo, mask) = ue.bool_info(p);
+            let mut b = [0u8; 1];
+            let _ = ue.proc.read(loc + bo, &mut b);
+            format!("{}", b[0] & mask != 0)
+        }
+        _ => match value_type(p) {
+            Some(ty) => {
+                let mut b = [0u8; 8];
+                let Ok(()) = ue.proc.read(loc, &mut b[..ty.size()]) else { return "??".into() };
+                let raw = ty.format(&b);
+                match ue.prop_enum(p).and_then(|e| ue.enum_name(e, raw.parse().ok()?)) {
+                    Some(n) => n,
+                    None => raw,
+                }
+            }
+            None => format!("({})", k.trim_end_matches("Property")),
+        },
+    }
+}
+
+/// Selector key that names a map key / set element: "Key.RowName" style for
+/// structs (prefix + naming field), the prefix alone for plain values.
+fn key_selector(ue: &Ue, p: &Prop, loc: u64, prefix: &str) -> Option<String> {
+    let join = |a: &str, b: &str| if a.is_empty() { b.to_string() } else if b.is_empty() { a.to_string() } else { format!("{a}.{b}") };
+    match p.kind.as_str() {
+        "StructProperty" => ue.prop_extra(p).and_then(|st| name_key_of(ue, loc, st)).map(|(k, v)| format!("{}={v}", join(prefix, &k))),
+        "NameProperty" | "StrProperty" | "IntProperty" | "Int64Property" | "ByteProperty" | "EnumProperty" | "UInt32Property" => {
+            Some(format!("{}={}", join(prefix, ""), key_text(ue, p, loc)))
+        }
+        _ => None,
+    }
+}
+
 pub struct UeView {
     pid: i32,
     loading: Option<JoinHandle<LoadResult>>,
@@ -103,6 +165,9 @@ pub struct UeView {
     props: HashMap<u64, Arc<Vec<Prop>>>,
     filter: String,
     edit: Option<(u64, String)>,
+    /// >0 while drawing map keys / set elements: shown read-only, because
+    /// changing them without rehashing breaks the game's lookups.
+    frozen: u32,
     pub adds: Vec<AddRequest>,
     pub status: Option<String>,
 }
@@ -117,6 +182,7 @@ impl Default for UeView {
             props: HashMap::new(),
             filter: String::new(),
             edit: None,
+            frozen: 0,
             adds: Vec::new(),
             status: None,
         }
@@ -384,19 +450,21 @@ impl UeView {
                     ui.weak(format!("… {} more not shown", num - shown));
                 }
             });
+        } else if is_container(kind) {
+            self.container_rows(ui, ctx, loc, p, offs, path, sel, label, depth);
         } else if kind == "BoolProperty" {
             let (boff, mask) = ue.bool_info(p);
             let mut b = [0u8; 1];
             let ok = ue.proc.read(loc + boff, &mut b).is_ok();
             let mut v = b[0] & mask != 0;
             ui.horizontal(|ui| {
-                if ui.add_enabled(ok, egui::Checkbox::new(&mut v, label)).changed() {
+                if ui.add_enabled(ok && self.frozen == 0, egui::Checkbox::new(&mut v, label)).changed() {
                     let nb = if v { b[0] | mask } else { b[0] & !mask };
                     let r = ue.proc.write(loc + boff, &[nb]);
                     crate::log!("UE toggle {path} -> {v} : {}", if r.is_ok() { "OK" } else { "FAILED" });
                 }
                 // Whole-byte bools can be table entries (Byte, 0/1); packed bitfields can't.
-                if mask == 0xFF && boff == 0 && ui.small_button("＋").on_hover_text("Add to cheat table (as a 0/1 byte)").clicked() {
+                if mask == 0xFF && boff == 0 && self.frozen == 0 && ui.small_button("＋").on_hover_text("Add to cheat table (as a 0/1 byte)").clicked() {
                     let segs: Vec<&str> = path.split('.').collect();
                     self.adds.push(AddRequest {
                         desc: segs[segs.len().saturating_sub(3)..].join("."),
@@ -414,7 +482,6 @@ impl UeView {
                 "NameProperty" => ue.fname(loc).unwrap_or_default(),
                 "StrProperty" => format!("\"{}\"", ue.fstring(loc).unwrap_or_default()),
                 "TextProperty" => "(text)".into(),
-                "MapProperty" | "SetProperty" => "(map/set — not browsable yet)".into(),
                 "WeakObjectProperty" | "SoftObjectProperty" | "LazyObjectProperty" => "(weak/soft reference)".into(),
                 k if k.contains("Delegate") => "(event)".into(),
                 k => format!("({})", k.trim_end_matches("Property")),
@@ -424,6 +491,79 @@ impl UeView {
                 ui.weak(shown);
             });
         }
+    }
+
+    /// Rows of a TMap / TSet. Map entries with a simple key and value show as
+    /// "key  value" rows; anything nested gets a header per entry.
+    #[allow(clippy::too_many_arguments)]
+    fn container_rows(&mut self, ui: &mut egui::Ui, ctx: &Ctx, loc: u64, p: &Prop, offs: &[u64], path: &str, sel: Option<&str>, label: &str, depth: usize) {
+        let ue = ctx.ue.clone();
+        let n = ue.sparse_len(loc);
+        let Some(info) = ue.container_info(p) else {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                ui.weak(format!("{{{n}}} (layout unreadable)"));
+            });
+            return;
+        };
+        let title = match &info.value {
+            Some(v) => format!("{label}  {{{n}}}  ({} → {})", type_name(&ue, &info.key), type_name(&ue, v)),
+            None => format!("{label}  {{{n}}}  (set of {})", type_name(&ue, &info.key)),
+        };
+        egui::CollapsingHeader::new(title).id_salt(path).show(ui, |ui| {
+            let slots = ue.sparse_slots(loc, info.stride, 500);
+            let shown = slots.len() as u64;
+            for (i, eloc) in slots {
+                // Elements live at [container data] + slot*stride, like arrays.
+                let mut eo = offs.to_vec();
+                eo.push(i * info.stride);
+                let epath = format!("{path}[{i}]");
+                let ktext = key_text(&ue, &info.key, eloc);
+                let mut kp = info.key.clone();
+                kp.offset = 0;
+                let Some(v) = &info.value else {
+                    // Set element: read-only (it *is* the hash key).
+                    let esel = sel.map(|s| match key_selector(&ue, &info.key, eloc, "") {
+                        Some(k) if !k.starts_with('=') => format!("{s}[{k}]"),
+                        _ => format!("{s}[{i}]"),
+                    });
+                    self.frozen += 1;
+                    let lab = if matches!(info.key.kind.as_str(), "StructProperty") || is_object(&info.key.kind) { format!("[{i}] {ktext}") } else { format!("[{i}]") };
+                    self.prop_row(ui, ctx, eloc, &kp, &eo, &epath, esel.as_deref(), &lab, depth + 1);
+                    self.frozen -= 1;
+                    continue;
+                };
+                let mut vp = v.clone();
+                vp.offset = info.value_offset;
+                let vo = child_offs(&eo, true, info.value_offset);
+                let vloc = eloc + info.value_offset;
+                // Follow the entry by its key, e.g. Map[Key.RowName=Sprinting].Value
+                let esel = key_selector(&ue, &info.key, eloc, "Key").map(|k| format!("{}[{k}]", sel.unwrap_or(path)));
+                let vsel = esel.as_ref().map(|s| format!("{s}.Value"));
+                let simple_key = !(info.key.kind == "StructProperty" && key_selector(&ue, &info.key, eloc, "").is_none());
+                let nested = matches!(v.kind.as_str(), "StructProperty" | "ArrayProperty" | "MapProperty" | "SetProperty") || is_object(&v.kind);
+                if simple_key && !nested {
+                    self.prop_row(ui, ctx, vloc, &vp, &vo, &format!("{epath}.Value"), vsel.as_deref(), &ktext, depth + 1);
+                } else {
+                    let vtext = match v.kind.as_str() {
+                        "StructProperty" => ue.prop_extra(v).map(|st| self.summary(&ue, vloc, st)).unwrap_or_default(),
+                        _ if is_object(&v.kind) => key_text(&ue, v, vloc),
+                        _ => String::new(),
+                    };
+                    let head = if vtext.is_empty() { format!("[{i}] {ktext}") } else { format!("[{i}] {ktext}  →  {vtext}") };
+                    egui::CollapsingHeader::new(head).id_salt(&epath).show(ui, |ui| {
+                        self.frozen += 1;
+                        let ksel = esel.as_ref().map(|s| format!("{s}.Key"));
+                        self.prop_row(ui, ctx, eloc, &kp, &child_offs(&eo, true, 0), &format!("{epath}.Key"), ksel.as_deref(), "Key", depth + 2);
+                        self.frozen -= 1;
+                        self.prop_row(ui, ctx, vloc, &vp, &vo, &format!("{epath}.Value"), vsel.as_deref(), "Value", depth + 2);
+                    });
+                }
+            }
+            if n > shown {
+                ui.weak(format!("… {} more not shown", n - shown));
+            }
+        });
     }
 
     /// A one-line description of a struct element: the first non-empty FName
@@ -472,6 +612,10 @@ impl UeView {
             ui.label(label);
             ui.weak(kind.trim_end_matches("Property"));
             let editing = matches!(&self.edit, Some((a, _)) if *a == loc);
+            if self.frozen > 0 {
+                ui.label(RichText::new(&cur).monospace()).on_hover_text("Map keys and set entries are read-only");
+                return;
+            }
             if editing {
                 let (_, buf) = self.edit.as_mut().unwrap();
                 let r = ui.add(egui::TextEdit::singleline(buf).desired_width(100.0));
@@ -503,9 +647,13 @@ impl UeView {
                 self.edit = Some((loc, cur.clone()));
             }
             if ui.small_button("＋").on_hover_text("Add to cheat table").clicked() {
-                // Short, readable description: last three path segments.
+                // Short, readable description: last three path segments, or
+                // "Key MapName" for a map value row (labelled by its key).
                 let segs: Vec<&str> = path.split('.').collect();
-                let desc = segs[segs.len().saturating_sub(3)..].join(".");
+                let desc = match segs.as_slice() {
+                    [.., map, "Value"] if label != "Value" => format!("{label} {}", map.split('[').next().unwrap_or(map)),
+                    _ => segs[segs.len().saturating_sub(3)..].join("."),
+                };
                 self.adds.push(AddRequest {
                     desc,
                     ty,
@@ -518,8 +666,10 @@ impl UeView {
                 if ui.small_button("🔗").on_hover_text(format!("Add to table, following the item by name:\n{sel}")).clicked() {
                     // Name the entry after the item it follows, e.g. "PressureGauge CurrentStack".
                     let item = sel.rsplit_once('=').map(|(_, r)| r.split(']').next().unwrap_or("")).unwrap_or("");
+                    // Map value rows are labelled by their key: name them after the map instead.
+                    let what = if label == item { sel.rsplit_once('[').map(|(l, _)| l.rsplit('.').next().unwrap_or(l)).unwrap_or(label) } else { label };
                     self.adds.push(AddRequest {
-                        desc: format!("{item} {label}"),
+                        desc: format!("{item} {what}"),
                         ty,
                         address: ctx.addr_expr(),
                         offsets: offs.iter().map(|o| format!("{o:X}")).collect(),
@@ -604,22 +754,21 @@ pub fn headless_test(proc: Process, clicks: &[String]) {
             })
             .collect()
     };
-    let mut frame = |events: Vec<Event>, view: &mut UeView| {
+    let frame = |events: Vec<Event>, view: &mut UeView| {
         let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
         ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| view.ui(ui, Some(&proc)));
         })
     };
     // Wait for loading.
-    let mut out = frame(vec![], &mut view);
     for _ in 0..100 {
+        frame(vec![], &mut view);
         if view.loaded.is_some() || view.error.is_some() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
-        out = frame(vec![], &mut view);
     }
-    out = frame(vec![], &mut view);
+    let mut out = frame(vec![], &mut view);
     for c in clicks {
         if let Some(f) = c.strip_prefix("filter=") {
             view.filter = f.to_string();
@@ -647,17 +796,29 @@ pub fn headless_test(proc: Process, clicks: &[String]) {
         let p = r.center();
         events.clear();
         events.push(Event::PointerMoved(p));
-        out = frame(std::mem::take(&mut events), &mut view);
-        out = frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }], &mut view);
-        out = frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }], &mut view);
-        for _ in 0..3 {
+        frame(std::mem::take(&mut events), &mut view);
+        frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }], &mut view);
+        frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }], &mut view);
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
             out = frame(vec![], &mut view);
         }
     }
     for r in &view.adds {
         println!("ADD REQUEST: desc='{}' ty={} addr={} offs={:?} ue_path={:?}", r.desc, r.ty.label(), r.address, r.offsets, r.ue_path);
     }
+    // Let open/close animations finish before the final snapshot.
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        out = frame(vec![], &mut view);
+    }
     let t = texts(&out);
+    if std::env::var_os("MEMTAMER_UI_DUMP").is_some() {
+        for (s, r) in &t {
+            println!("  y={:6.0} x={:4.0}  {s}", r.min.y, r.min.x);
+        }
+        return;
+    }
     println!("--- {} text items visible; those near the last click:", t.len());
     let last = clicks.last().cloned().unwrap_or_default();
     if let Some(i) = t.iter().position(|(s, _)| s.starts_with(last.as_str())) {
@@ -689,7 +850,24 @@ pub enum UNode {
     Obj { base: u64, st: u64, offs: Vec<u64> },
     Struct { base: u64, st: u64, offs: Vec<u64> },
     Array { loc: u64, inner: Prop, offs: Vec<u64> },
+    /// A TMap or TSet (info.value is None for sets).
+    Map { loc: u64, info: crate::ue::Container, offs: Vec<u64> },
+    /// One TMap entry; its fields are "Key" and "Value".
+    Pair { base: u64, info: crate::ue::Container, offs: Vec<u64> },
     Leaf { loc: u64, prop: Prop, offs: Vec<u64> },
+}
+
+impl UNode {
+    fn clone_node(&self) -> UNode {
+        match self {
+            UNode::Obj { base, st, offs } => UNode::Obj { base: *base, st: *st, offs: offs.clone() },
+            UNode::Struct { base, st, offs } => UNode::Struct { base: *base, st: *st, offs: offs.clone() },
+            UNode::Array { loc, inner, offs } => UNode::Array { loc: *loc, inner: inner.clone(), offs: offs.clone() },
+            UNode::Map { loc, info, offs } => UNode::Map { loc: *loc, info: info.clone(), offs: offs.clone() },
+            UNode::Pair { base, info, offs } => UNode::Pair { base: *base, info: info.clone(), offs: offs.clone() },
+            UNode::Leaf { loc, prop, offs } => UNode::Leaf { loc: *loc, prop: prop.clone(), offs: offs.clone() },
+        }
+    }
 }
 
 /// What a write should do: plain bytes, or set/clear bits of a bool bitfield.
@@ -735,6 +913,9 @@ impl UeCtx {
         } else if p.kind == "ArrayProperty" {
             let inner = ue.array_inner(p).ok_or("array element type unreadable")?;
             Ok(UNode::Array { loc, inner, offs })
+        } else if is_container(&p.kind) {
+            let info = ue.container_info(p).ok_or("map/set layout unreadable")?;
+            Ok(UNode::Map { loc, info, offs })
         } else {
             Ok(UNode::Leaf { loc, prop: p.clone(), offs })
         }
@@ -758,6 +939,30 @@ impl UeCtx {
         let mut el = inner.clone();
         el.offset = 0;
         self.make_node(&el, data + i * es, eo)
+    }
+
+    /// Entry in sparse slot `i` of a map/set: a Pair for maps, the element itself for sets.
+    fn slot(&self, loc: u64, info: &crate::ue::Container, offs: &[u64], i: u64) -> Result<UNode, String> {
+        let eloc = self
+            .ue
+            .sparse_slots(loc, info.stride, usize::MAX)
+            .into_iter()
+            .find(|&(s, _)| s == i)
+            .map(|(_, a)| a)
+            .ok_or_else(|| format!("slot {i} is empty (entry removed?)"))?;
+        let mut eo = offs.to_vec();
+        eo.push(i * info.stride);
+        if info.value.is_some() {
+            return Ok(UNode::Pair { base: eloc, info: info.clone(), offs: eo });
+        }
+        let mut el = info.key.clone();
+        el.offset = 0;
+        self.make_node(&el, eloc, eo)
+    }
+
+    /// Text that names a map/set entry (its key) for `[Key]` lookups and listings.
+    fn entry_key_text(&self, info: &crate::ue::Container, eloc: u64) -> String {
+        key_text(&self.ue, &info.key, eloc)
     }
 
     /// Split a path into segments, keeping dots inside [...] (selector keys
@@ -786,6 +991,18 @@ impl UeCtx {
 
     /// Look up a named field on an object/struct node.
     fn step_field(&self, node: &UNode, name: &str) -> Result<UNode, String> {
+        if let UNode::Pair { base, info, offs } = node {
+            let (p, off) = if name.eq_ignore_ascii_case("key") {
+                (info.key.clone(), 0)
+            } else if name.eq_ignore_ascii_case("value") {
+                (info.value.clone().ok_or("set entries have no Value")?, info.value_offset)
+            } else {
+                return Err(format!("map entries have only Key and Value, not '{name}'"));
+            };
+            let mut p = p;
+            p.offset = off;
+            return self.make_node(&p, base + off, child_offs(offs, true, off));
+        }
         let (base, st, offs, inline) = match node {
             UNode::Obj { base, st, offs } => (*base, *st, offs.clone(), false),
             UNode::Struct { base, st, offs } => (*base, *st, offs.clone(), true),
@@ -805,6 +1022,9 @@ impl UeCtx {
     /// picks the first element whose sub-field reads as Value, so entries follow
     /// an item when it moves to another slot.
     fn apply_index(&self, node: &UNode, idx: &str) -> Result<UNode, String> {
+        if let UNode::Map { loc, info, offs } = node {
+            return self.map_index(*loc, info, offs, idx);
+        }
         let UNode::Array { loc, inner, offs } = node else {
             return Err("index used on something that isn't an array".into());
         };
@@ -832,7 +1052,48 @@ impl UeCtx {
         Err(format!("no element with {key}={want} (item used up or moved out?)"))
     }
 
+    /// "[3]" = slot 3; "[Key.RowName=X]" / "[Field=X]" = first entry whose
+    /// sub-field reads X; a bare "[X]" = the entry whose key reads X.
+    fn map_index(&self, loc: u64, info: &crate::ue::Container, offs: &[u64], idx: &str) -> Result<UNode, String> {
+        let idx = idx.trim();
+        if let Ok(i) = idx.parse::<u64>() {
+            return self.slot(loc, info, offs, i);
+        }
+        let slots = self.ue.sparse_slots(loc, info.stride, 100_000);
+        let Some((key, want)) = idx.split_once('=') else {
+            let want = idx.trim_matches('"');
+            for (i, eloc) in &slots {
+                if self.entry_key_text(info, *eloc) == want {
+                    return self.slot(loc, info, offs, *i);
+                }
+            }
+            return Err(format!("no entry with key {want}"));
+        };
+        let (key, want) = (key.trim(), want.trim().trim_matches('"'));
+        for (i, _) in slots {
+            let Ok(el) = self.slot(loc, info, offs, i) else { continue };
+            let leaf = if key.is_empty() {
+                Ok(el.clone_node())
+            } else {
+                key.split('.').try_fold(el.clone_node(), |n, k| self.step_field(&n, k))
+            };
+            if let Ok(UNode::Leaf { loc, prop, .. }) = leaf {
+                if self.describe(&prop, loc).trim_matches('"') == want || key_text(&self.ue, &prop, loc) == want {
+                    return Ok(el);
+                }
+            }
+        }
+        Err(format!("no entry with {key}={want} (removed?)"))
+    }
+
     pub fn resolve(&self, path: &str) -> Result<UNode, String> {
+        self.resolve_ex(path).map(|(n, _)| n)
+    }
+
+    /// Like resolve, also reporting whether the path goes through a map key
+    /// or set entry (those must not be written: the hash would go stale).
+    fn resolve_ex(&self, path: &str) -> Result<(UNode, bool), String> {
+        let mut frozen = false;
         let segs = Self::segments(path);
         let mut parts = segs.iter().map(String::as_str);
         let root_name = parts.next().ok_or("empty path")?;
@@ -851,15 +1112,19 @@ impl UeCtx {
                 None => (part, None),
             };
             if !name.is_empty() {
+                frozen |= matches!(node, UNode::Pair { .. }) && name.eq_ignore_ascii_case("key");
                 node = self.step_field(&node, name)?;
             }
             match idx {
-                Some(i) => node = self.apply_index(&node, i)?,
+                Some(i) => {
+                    frozen |= matches!(&node, UNode::Map { info, .. } if info.value.is_none());
+                    node = self.apply_index(&node, i)?
+                }
                 None if name.is_empty() => return Err("empty path segment".into()),
                 None => {}
             }
         }
-        Ok(node)
+        Ok((node, frozen))
     }
 
     /// Address of the single value at `path` (used to resolve table entries).
@@ -871,9 +1136,6 @@ impl UeCtx {
         }
     }
 
-    pub fn name_key(&self, base: u64, st: u64) -> Option<(String, String)> {
-        name_key_of(&self.ue, base, st)
-    }
 }
 
 /// For a struct array element: the sub-field that names it (e.g.
@@ -927,6 +1189,16 @@ impl UeCtx {
                     }
                 });
                 format!("[{}] of {}", self.array_len(loc), inner.unwrap_or_default())
+            }
+            "MapProperty" | "SetProperty" => {
+                let n = ue.sparse_len(loc);
+                match ue.container_info(p) {
+                    Some(c) => match &c.value {
+                        Some(v) => format!("{{{n}}} map {} → {}", type_name(ue, &c.key), type_name(ue, v)),
+                        None => format!("{{{n}}} set of {}", type_name(ue, &c.key)),
+                    },
+                    None => format!("{{{n}}} (layout unreadable)"),
+                }
             }
             "BoolProperty" => {
                 let (bo, mask) = ue.bool_info(p);
@@ -1008,10 +1280,56 @@ impl UeCtx {
                         Ok(UNode::Struct { base, st, .. }) => self.summary(base, st),
                         Ok(UNode::Obj { base, .. }) => format!("{} '{}'", self.ue.class_name(base), self.ue.obj_name(base).unwrap_or_default()),
                         Ok(UNode::Leaf { loc, prop, .. }) => self.describe(&prop, loc),
-                        Ok(UNode::Array { .. }) => "(nested array)".into(),
+                        Ok(UNode::Array { .. } | UNode::Map { .. } | UNode::Pair { .. }) => "(nested container)".into(),
                         Err(e) => e,
                     };
                     out.push(format!("  [{i}] {line}"));
+                }
+            }
+            UNode::Map { loc, info, offs } => {
+                let slots = self.ue.sparse_slots(loc, info.stride, 100_000);
+                out.push(match &info.value {
+                    Some(v) => format!("{path}: map of {} ({} → {}); entries as [slot] key = value", slots.len(), type_name(&self.ue, &info.key), type_name(&self.ue, v)),
+                    None => format!("{path}: set of {} ({})", slots.len(), type_name(&self.ue, &info.key)),
+                });
+                for (i, eloc) in slots {
+                    let k = self.entry_key_text(&info, eloc);
+                    if !f.is_empty() && !k.to_lowercase().contains(&f) {
+                        continue;
+                    }
+                    total += 1;
+                    if out.len() > limit {
+                        continue;
+                    }
+                    let line = match &info.value {
+                        None => k,
+                        Some(_) => match self.step_field(&UNode::Pair { base: eloc, info: info.clone(), offs: offs.clone() }, "Value") {
+                            Ok(UNode::Leaf { loc, prop, .. }) => format!("{k} = {}", self.describe(&prop, loc)),
+                            Ok(UNode::Struct { base, st, .. }) => format!("{k} = {{{}}} {}", self.ue.obj_name(st).unwrap_or_default(), self.summary(base, st)),
+                            Ok(UNode::Obj { base, .. }) => format!("{k} = {} '{}'", self.ue.class_name(base), self.ue.obj_name(base).unwrap_or_default()),
+                            Ok(_) => format!("{k} = (nested container)"),
+                            Err(e) => format!("{k} = {e}"),
+                        },
+                    };
+                    out.push(format!("  [{i}] {line}"));
+                }
+                if info.value.is_some() {
+                    out.push("  (address a value as Path[KeyText].Value, e.g. by the key shown; keys themselves are read-only)".into());
+                }
+            }
+            UNode::Pair { base, info, offs } => {
+                out.push(format!("{path}: map entry"));
+                let n = UNode::Pair { base, info: info.clone(), offs };
+                for f in ["Key", "Value"] {
+                    total += 1;
+                    let line = match self.step_field(&n, f) {
+                        Ok(UNode::Leaf { loc, prop, .. }) => self.describe(&prop, loc),
+                        Ok(UNode::Struct { st, .. }) => format!("{{{}}}", self.ue.obj_name(st).unwrap_or_default()),
+                        Ok(UNode::Obj { base, .. }) => format!("{} '{}'", self.ue.class_name(base), self.ue.obj_name(base).unwrap_or_default()),
+                        Ok(_) => "(container)".into(),
+                        Err(e) => e,
+                    };
+                    out.push(format!("  {f}: {line}"));
                 }
             }
             UNode::Leaf { loc, prop, .. } => {
@@ -1051,6 +1369,24 @@ impl UeCtx {
                     }
                     continue;
                 }
+                UNode::Map { loc, info, offs } => {
+                    for (i, eloc) in self.ue.sparse_slots(loc, info.stride, 32) {
+                        let k = self.entry_key_text(&info, eloc);
+                        if let Ok(n) = self.slot(loc, &info, &offs, i) {
+                            let p = if info.value.is_some() { format!("{npath}[{k}]") } else { format!("{npath}[{i}]") };
+                            queue.push_back((n, p, depth + 1));
+                        }
+                    }
+                    continue;
+                }
+                UNode::Pair { .. } => {
+                    if let Ok(v) = self.step_field(&node, "Value") {
+                        if !matches!(v, UNode::Leaf { .. }) {
+                            queue.push_back((v, format!("{npath}.Value"), depth + 1));
+                        }
+                    }
+                    continue;
+                }
                 UNode::Leaf { .. } => continue,
             };
             if !seen.insert(base ^ st) {
@@ -1061,7 +1397,7 @@ impl UeCtx {
                 if p.name.to_lowercase().contains(&q) {
                     results.push(format!("{child}: {} = {}", p.kind.trim_end_matches("Property"), self.describe(&p, base + p.offset)));
                 }
-                let expandable = matches!(p.kind.as_str(), "StructProperty" | "ArrayProperty")
+                let expandable = matches!(p.kind.as_str(), "StructProperty" | "ArrayProperty" | "MapProperty" | "SetProperty")
                     || (is_object(&p.kind) && !p.kind.starts_with("Class"));
                 if depth + 1 < max_depth && expandable {
                     let co = child_offs(&offs, inline, p.offset);
@@ -1078,7 +1414,11 @@ impl UeCtx {
     }
 
     pub fn plan_write(&self, path: &str, value: &str) -> Result<WritePlan, String> {
-        let UNode::Leaf { loc, prop, .. } = self.resolve(path)? else {
+        let (node, frozen) = self.resolve_ex(path)?;
+        if frozen {
+            return Err("map keys and set entries can't be written (the game's hash lookup would break); write the entry's Value instead".into());
+        }
+        let UNode::Leaf { loc, prop, .. } = node else {
             return Err(format!("{path} is not a single value"));
         };
         if prop.kind == "BoolProperty" {
@@ -1092,7 +1432,11 @@ impl UeCtx {
     }
 
     pub fn table_entry(&self, path: &str) -> Result<(ValueType, String, Vec<String>), String> {
-        let UNode::Leaf { prop, offs, .. } = self.resolve(path)? else {
+        let (node, frozen) = self.resolve_ex(path)?;
+        if frozen {
+            return Err("map keys and set entries can't be table entries; use the entry's Value".into());
+        }
+        let UNode::Leaf { prop, offs, .. } = node else {
             return Err(format!("{path} is not a single value"));
         };
         let ty = if prop.kind == "BoolProperty" {
@@ -1106,9 +1450,6 @@ impl UeCtx {
         Ok((ty, self.c().addr_expr(), offs.iter().map(|o| format!("{o:X}")).collect()))
     }
 
-    pub fn process(&self) -> &Process {
-        &self.ue.proc
-    }
 }
 
 /// Apply a WritePlan (handles bool bitfields).

@@ -9,6 +9,7 @@
 use std::fs;
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(windows, allow(dead_code))] // Windows only ever reports Ok
 pub enum Access {
     Ok,
     /// Needs CAP_SYS_PTRACE on the binary (scope 1 or 2).
@@ -37,6 +38,7 @@ pub fn check() -> Access {
 }
 
 /// Pure decision, separated for testing.
+#[cfg(any(target_os = "linux", test))]
 pub fn decide(scope: u8, has_cap: bool, root: bool) -> Access {
     let has_ptrace_cap = || has_cap;
     match scope {

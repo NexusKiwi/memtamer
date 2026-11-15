@@ -42,6 +42,7 @@ pub fn running_games() -> Vec<GameProc> {
 pub struct SteamGame {
     pub app_id: u32,
     pub name: String,
+    #[cfg_attr(not(windows), allow(dead_code))] // matched against exe paths on Windows
     pub install_dir: PathBuf,
 }
 

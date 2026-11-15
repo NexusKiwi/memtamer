@@ -190,12 +190,29 @@ fn main() -> eframe::Result {
                         Err(err) => println!("   (not a leaf: {err})"),
                     }
                     println!("{}", e.list(p, "", 20).unwrap_or_else(|x| format!("   error: {x}")));
-                    if let Ok((ty, addr, offs)) = e.table_entry(p) {
-                        println!("   CE path now: {addr} +{} ({})", offs.join(","), ty.label());
+                    match e.table_entry(p) {
+                        Ok((ty, addr, offs)) => println!("   CE path now: {addr} +{} ({})", offs.join(","), ty.label()),
+                        Err(err) => println!("   table entry: {err}"),
+                    }
+                    // Dry plan only; nothing is written.
+                    match e.plan_write(p, "1") {
+                        Ok(w) => println!("   write plan: {} @ {:X}", w.desc, w.addr),
+                        Err(err) => println!("   write plan: {err}"),
                     }
                 }
             }
             Err(err) => println!("load failed: {err}"),
+        }
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--ue-search") {
+        // `--ue-search <pid> <path> <query> [depth]`: same as the ue_search MCP tool.
+        let pid: i32 = args[2].parse().expect("pid");
+        let proc = mem::Process::open(pid).expect("open");
+        let depth = args.get(5).and_then(|d| d.parse().ok()).unwrap_or(4);
+        match ue_view::engine_for(proc).and_then(|e| e.search(&args[3], &args[4], depth)) {
+            Ok(t) => println!("{t}"),
+            Err(err) => println!("error: {err}"),
         }
         return Ok(());
     }
@@ -399,7 +416,7 @@ fn cli_ue(a: &[String]) {
                 ue.super_struct(c).map(|s| ue.path_name(s)));
             for p in ue.all_props(c) {
                 let inner = if p.kind == "StructProperty" { ue.prop_extra(&p).and_then(|s| ue.obj_name(s)).map(|n| format!(" <{n}>")).unwrap_or_default() } else { String::new() };
-                println!("  +{:<6X} {:<28} {:<20} size={} dim={}{inner}", p.offset, p.name, p.kind, p.elem_size, p.array_dim);
+                println!("  +{:<6X} {:<28} {:<20} size={} dim={}{inner} @{:X}", p.offset, p.name, p.kind, p.elem_size, p.array_dim, p.addr);
             }
         }
         "obj" => {
@@ -500,6 +517,27 @@ fn cli_ue(a: &[String]) {
                     _ => format!("{raw:X}"),
                 };
                 println!("  +{:<5X} {:<34} {:<16} {}", f.offset, f.name, f.kind, shown);
+            }
+        }
+        "kind" => {
+            // Live instances that have a property of this kind, e.g. `kind SetProperty`.
+            let mut shown = 0;
+            for i in 0..ue.num_objects() {
+                let Some(o) = ue.object(i) else { continue };
+                let Some(c) = ue.obj_class(o) else { continue };
+                if ue.obj_name(o).is_some_and(|n| n.starts_with("Default__")) {
+                    continue;
+                }
+                for p in ue.all_props(c).into_iter().filter(|p| p.kind == arg) {
+                    let n = if p.kind == "ArrayProperty" { 0 } else { ue.sparse_len(o + p.offset) };
+                    if n > 0 {
+                        println!("{o:X} {} .{} +{:X} n={n} prop@{:X}", ue.class_name(o), p.name, p.offset, p.addr);
+                        shown += 1;
+                    }
+                }
+                if shown >= 15 {
+                    break;
+                }
             }
         }
         "raw" => {

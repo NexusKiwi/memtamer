@@ -75,6 +75,16 @@ pub struct Prop {
     pub addr: u64, // address of the FProperty itself, for type-specific info
 }
 
+/// Layout of a TMap/TSet property: key (or set element), value, and the
+/// byte size of one sparse-array element.
+#[derive(Clone, Debug)]
+pub struct Container {
+    pub key: Prop,
+    pub value: Option<Prop>,
+    pub value_offset: u64,
+    pub stride: u64,
+}
+
 fn find_all(hay: &[u8], needle: &[u8]) -> Vec<usize> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -124,7 +134,7 @@ impl Ue {
             .into_iter()
             .find(|&o| self.class_name(o) == "Class")
             .ok_or_else(|| anyhow!("Actor class not found"))?;
-        let mut l = Layout::default();
+        let l = Layout::default();
         let f = self.proc.read_ptr(actor + l.struct_child_props)?;
         if f == 0 {
             bail!("Actor has no properties");
@@ -148,7 +158,6 @@ impl Ue {
         if self.fname(f + l.field_name).is_some_and(|n| n == "PrimaryActorTick") {
             return Ok(l);
         }
-        l.field_name = 0x20;
         bail!("unrecognised FField layout (first Actor property name unreadable)")
     }
 
@@ -393,6 +402,118 @@ impl Ue {
             }
         }
         None
+    }
+
+    /// Key/value (MapProperty) or element (SetProperty) properties and the
+    /// element layout of the backing sparse array.
+    pub fn container_info(&self, p: &Prop) -> Option<Container> {
+        let is_map = p.kind == "MapProperty";
+        if !is_map && p.kind != "SetProperty" {
+            return None;
+        }
+        let owned = |c: u64| c > 0x10000 && self.proc.read_ptr(c + 0x10).is_ok_and(|o| o & !1 == p.addr);
+        let rd = |a: u64| {
+            let mut b = [0u8; 4];
+            self.proc.read(a, &mut b).ok().map(|_| i32::from_le_bytes(b))
+        };
+        for off in [0x70u64, 0x78, 0x80] {
+            let Ok(k) = self.proc.read_ptr(p.addr + off) else { continue };
+            if !owned(k) {
+                continue;
+            }
+            let key = self.prop_at(k);
+            let ks = key.elem_size.max(1) as u64;
+            if is_map {
+                let v = self.proc.read_ptr(p.addr + off + 8).ok().filter(|&v| owned(v))?;
+                let value = self.prop_at(v);
+                let vs = value.elem_size.max(1) as u64;
+                // FScriptMapLayout { ValueOffset, SetLayout { HashNextIdOffset, HashIndexOffset, Size } }
+                let l = p.addr + off + 16;
+                let (vo, size) = (rd(l), rd(l + 12));
+                let ok = |vo: i32, size: i32| vo as u64 == value.offset && vo as u64 >= ks && (size as u64) >= vo as u64 + vs + 8 && size <= 0x10000 && size % 4 == 0;
+                let (value_offset, stride) = match (vo, size) {
+                    (Some(vo), Some(size)) if ok(vo, size) => (vo as u64, size as u64),
+                    _ => {
+                        let al = if ks % 8 == 0 && vs % 8 == 0 { 8 } else { 4 };
+                        let vo = if value.offset >= ks { value.offset } else { ks.next_multiple_of(al) };
+                        (vo, ((vo + vs).next_multiple_of(4) + 8).next_multiple_of(al))
+                    }
+                };
+                return Some(Container { key, value: Some(value), value_offset, stride });
+            }
+            // FScriptSetLayout { HashNextIdOffset, HashIndexOffset, Size }
+            let size = rd(p.addr + off + 16).filter(|&s| s as u64 >= ks + 8 && s <= 0x10000 && s % 4 == 0);
+            let stride = match size {
+                Some(s) => s as u64,
+                None => {
+                    let al = if ks % 8 == 0 { 8 } else { 4 };
+                    (ks.next_multiple_of(4) + 8).next_multiple_of(al)
+                }
+            };
+            return Some(Container { key, value: None, value_offset: 0, stride });
+        }
+        None
+    }
+
+    /// The UEnum behind an EnumProperty / ByteProperty, if any.
+    pub fn prop_enum(&self, p: &Prop) -> Option<u64> {
+        if p.kind != "EnumProperty" && p.kind != "ByteProperty" {
+            return None;
+        }
+        [0x70u64, 0x78, 0x80].into_iter().filter_map(|o| self.proc.read_ptr(p.addr + o).ok()).find(|&e| e > 0x10000 && matches!(self.class_name(e).as_str(), "Enum" | "UserDefinedEnum"))
+    }
+
+    /// Name of `value` in enum `e` ("EBodyLimbs::Head" → "Head").
+    /// UEnum::Names is a TArray<TPair<FName, int64>> at +0x40.
+    pub fn enum_name(&self, e: u64, value: i64) -> Option<String> {
+        let data = self.proc.read_ptr(e + 0x40).ok().filter(|&d| d != 0)?;
+        let mut nb = [0u8; 4];
+        self.proc.read(e + 0x48, &mut nb).ok()?;
+        let n = i32::from_le_bytes(nb).clamp(0, 4096) as usize;
+        let mut buf = vec![0u8; n * 16];
+        self.proc.read(data, &mut buf).ok()?;
+        buf.chunks(16).find(|c| i64::from_le_bytes(c[8..16].try_into().unwrap()) == value).and_then(|c| {
+            let name = self.name(u32::from_le_bytes(c[0..4].try_into().unwrap()))?;
+            Some(name.rsplit("::").next().unwrap_or(&name).to_string())
+        })
+    }
+
+    /// Live slots of a TSet/TMap at `loc`: (slot index, element address).
+    /// Removed entries leave holes, so the allocation bit array decides.
+    pub fn sparse_slots(&self, loc: u64, stride: u64, limit: usize) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let Ok(data) = self.proc.read_ptr(loc) else { return out };
+        let mut nb = [0u8; 4];
+        if data == 0 || self.proc.read(loc + 8, &mut nb).is_err() {
+            return out;
+        }
+        let num = i32::from_le_bytes(nb).clamp(0, 1 << 20) as u64;
+        // TBitArray<TInlineAllocator<4>>: 16 inline bytes, heap pointer, NumBits.
+        let heap = self.proc.read_ptr(loc + 0x20).unwrap_or(0);
+        let bits_at = if heap != 0 { heap } else { loc + 0x10 };
+        let mut bits = vec![0u8; num.div_ceil(8) as usize];
+        if self.proc.read(bits_at, &mut bits).is_err() {
+            return out;
+        }
+        for i in 0..num {
+            if bits[(i / 8) as usize] >> (i % 8) & 1 != 0 {
+                out.push((i, data + i * stride));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Number of live entries in a TSet/TMap (slots minus free-list length).
+    pub fn sparse_len(&self, loc: u64) -> u64 {
+        let mut b = [0u8; 4];
+        let mut f = [0u8; 4];
+        if self.proc.read(loc + 8, &mut b).is_err() || self.proc.read(loc + 0x34, &mut f).is_err() {
+            return 0;
+        }
+        (i32::from_le_bytes(b).max(0) - i32::from_le_bytes(f).max(0)).max(0) as u64
     }
 
     /// BoolProperty bitfield info: (byte offset within the field, bit mask).
