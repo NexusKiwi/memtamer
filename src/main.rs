@@ -14,6 +14,8 @@ mod mem;
 mod perms;
 mod platform;
 mod ptrscan;
+mod py;
+mod py_view;
 mod scan;
 mod sound;
 mod ue;
@@ -241,6 +243,10 @@ fn main() -> eframe::Result {
     }
     if args.get(1).map(String::as_str) == Some("--ue") {
         cli_ue(&args[2..]);
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--py") {
+        cli_py(&args[2..]);
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("--refs") {
@@ -653,4 +659,48 @@ fn watch(p: &mem::Process, rt: &aa::live::Runtime, secs: u64) {
         }
         std::thread::sleep(std::time::Duration::from_secs(2).min(end - std::time::Instant::now()));
     }
+}
+
+/// Developer/agent test: memtamer --py <pid> roots | list <path> [filter] | search <path> <query> [depth]
+/// | find <class path> [Field=Value] | pathto <hex addr> [depth] | leaf <path> | write <path> <value>
+fn cli_py(a: &[String]) {
+    let pid: i32 = a[0].parse().expect("pid");
+    let proc = match mem::Process::open(pid) {
+        Ok(p) => p,
+        Err(e) => return eprintln!("{e}"),
+    };
+    let t = std::time::Instant::now();
+    let py = match py::Py::attach(proc) {
+        Ok(p) => p,
+        Err(e) => return eprintln!("{e}"),
+    };
+    eprintln!("attached in {:.2}s: interp {:X} small0 {:X} types {:X?}", t.elapsed().as_secs_f32(), py.interp, py.small0, py.t);
+    let arg = |i: usize| a.get(i).cloned().unwrap_or_default();
+    let t = std::time::Instant::now();
+    let out = match a.get(1).map(String::as_str).unwrap_or("roots") {
+        "roots" => Ok(py.roots_text()),
+        "list" => py.list(&arg(2), &arg(3), 300),
+        "search" => py.search(&arg(2), &arg(3), arg(4).parse().unwrap_or(4), 200),
+        "find" => py.find_instances(&arg(2), &arg(3), 40),
+        "pathto" => {
+            let addr = u64::from_str_radix(arg(2).trim_start_matches('@').trim_start_matches("0x"), 16).expect("hex");
+            Ok(py.paths_to(addr, arg(3).parse().unwrap_or(8), 20).join("\n"))
+        }
+        "rawrefs" => {
+            let addr = u64::from_str_radix(arg(2).trim_start_matches('@').trim_start_matches("0x"), 16).expect("hex");
+            let refs = py.scan_refs(&std::collections::HashSet::from([addr]));
+            Ok(refs.iter().map(|(_, at)| {
+                let o = at - 0x10;
+                format!("{at:X}  as +0x10 of {o:X}: {}", if py.is_live(o) { py.short(o) } else { "-".into() })
+            }).collect::<Vec<_>>().join("\n"))
+        }
+        "leaf" => py.leaf(&arg(2)).map(|(t, a)| format!("{} @ {a:X}", t.label())),
+        "write" => py.write(&arg(2), &arg(3)).map_err(|e| e.to_string()),
+        other => Err(format!("unknown py command {other}")),
+    };
+    match out {
+        Ok(s) => println!("{s}"),
+        Err(e) => eprintln!("error: {e}"),
+    }
+    eprintln!("({:.2}s)", t.elapsed().as_secs_f32());
 }

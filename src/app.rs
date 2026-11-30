@@ -19,16 +19,49 @@ struct FreezeTarget {
     address: String,
     offsets: Vec<String>,
     bytes: Vec<u8>,
-    /// Name-based Unreal path, resolved fresh each tick (follows moved items).
-    ue: Option<(crate::ue_view::UeCtx, String)>,
+    /// Name-based path (Unreal, or Python with a "py:" prefix), resolved fresh each tick.
+    ue: Option<(NameCtx, String)>,
 }
 
-/// Resolve an entry: name-based Unreal path if it has one, else CE address+offsets.
-fn resolve_any(proc: &Process, ue: Option<&crate::ue_view::UeCtx>, ue_path: Option<&String>, address: &str, offsets: &[String]) -> Result<u64, String> {
+/// Readers that name-based entries resolve through.
+#[derive(Clone, Default)]
+pub struct NameCtx {
+    pub ue: Option<crate::ue_view::UeCtx>,
+    pub py: Option<crate::py::PyCtx>,
+}
+
+fn py_path(p: &str) -> Option<&str> {
+    p.strip_prefix("py:")
+}
+
+/// Resolve an entry: name-based path if it has one, else CE address+offsets.
+fn resolve_any(proc: &Process, ctx: Option<&NameCtx>, ue_path: Option<&String>, address: &str, offsets: &[String]) -> Result<u64, String> {
     match ue_path {
-        Some(path) => ue.ok_or("Unreal data not loaded yet")?.leaf_addr(path),
+        Some(path) => match py_path(path) {
+            Some(pp) => {
+                let py = ctx.and_then(|c| c.py.as_ref()).ok_or("Python data not loaded yet")?;
+                crate::py::without_scan(|| py.0.leaf(pp)).map(|(_, a)| a)
+            }
+            None => ctx.and_then(|c| c.ue.as_ref()).ok_or("Unreal data not loaded yet")?.leaf_addr(path),
+        },
         None => ct::resolve(proc, address, offsets).map_err(|e| e.to_string()),
     }
+}
+
+/// Write an entry's value. Python values are never changed in place (small
+/// numbers are shared by the whole game): the attribute is pointed at an
+/// object holding the new value instead.
+fn write_any(proc: &Process, ctx: Option<&NameCtx>, ue_path: Option<&String>, addr: u64, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(pp) = ue_path.and_then(|p| py_path(p)) {
+        let py = ctx.and_then(|c| c.py.as_ref()).ok_or_else(|| anyhow::anyhow!("Python data not loaded yet"))?;
+        let text = match bytes.len() {
+            4 => i32::from_le_bytes(bytes.try_into().unwrap()).to_string(),
+            8 => f64::from_le_bytes(bytes.try_into().unwrap()).to_string(),
+            n => anyhow::bail!("Python entries are 4 Bytes (int) or Double (float), not {n} bytes"),
+        };
+        return crate::py::without_scan(|| py.0.write(pp, &text)).map(|_| ());
+    }
+    proc.write(addr, bytes)
 }
 
 #[derive(Default)]
@@ -53,7 +86,7 @@ fn spawn_freezer(state: Arc<Mutex<FreezeState>>) {
         for t in targets {
             let ue = t.ue.as_ref().map(|(c, p)| (c, p));
             if let Ok(a) = resolve_any(&proc, ue.map(|u| u.0), ue.map(|u| u.1), &t.address, &t.offsets) {
-                let _ = proc.write(a, &t.bytes);
+                let _ = write_any(&proc, ue.map(|u| u.0), ue.map(|u| u.1), a, &t.bytes);
             }
         }
     });
@@ -182,6 +215,7 @@ enum Tab {
     Table,
     Pointers,
     Unreal,
+    Python,
 }
 
 type PtrJobResult = Result<(Vec<PtrPath>, usize, usize), String>;
@@ -255,6 +289,8 @@ pub struct App {
     ptr_value: String,
     ptr_undo: Option<Vec<PtrPath>>,
     ue_view: crate::ue_view::UeView,
+    py_state: crate::py::PyState,
+    py_view: crate::py_view::PyView,
 
     // AI agent access (MCP)
     agent_rx: Option<std::sync::mpsc::Receiver<crate::agent::Request>>,
@@ -286,6 +322,7 @@ fn load_setting(key: &str, default: bool) -> bool {
 
 enum WriteTarget {
     Ue(crate::ue_view::WritePlan),
+    Py { path: String, value: String },
     Raw { addr: u64, bytes: Vec<u8> },
 }
 
@@ -342,6 +379,8 @@ impl App {
             ptr_value: String::new(),
             ptr_undo: None,
             ue_view: Default::default(),
+            py_state: Default::default(),
+            py_view: Default::default(),
             agent_rx: None,
             agent_wake: Arc::new(Mutex::new(None)),
             agent_enabled: false,
@@ -981,8 +1020,11 @@ impl App {
         // Cheat Engine (which ignores memtamerUePath) still gets a working entry.
         if let Some(ctx) = self.ue_ctx_if_needed() {
             for e in &mut self.entries {
-                if let (Some(p), EntryKind::Value { address, offsets, .. }) = (&e.ue_path, &mut e.kind) {
-                    if let Ok((_, a, o)) = ctx.table_entry(p) {
+                if let (Some(p), EntryKind::Value { address, offsets, .. }, Some(ue)) = (&e.ue_path, &mut e.kind, &ctx.ue) {
+                    if py_path(p).is_some() {
+                        continue;
+                    }
+                    if let Ok((_, a, o)) = ue.table_entry(p) {
                         *address = a;
                         *offsets = o;
                     }
@@ -1256,12 +1298,22 @@ impl App {
     }
 
     /// Unreal context, but only loaded when some entry actually needs it.
-    fn ue_ctx_if_needed(&mut self) -> Option<crate::ue_view::UeCtx> {
-        if !self.entries.iter().any(|e| e.ue_path.is_some()) {
+    fn ue_ctx_if_needed(&mut self) -> Option<NameCtx> {
+        let need_py = self.entries.iter().any(|e| e.ue_path.as_deref().is_some_and(|p| py_path(p).is_some()));
+        let need_ue = self.entries.iter().any(|e| e.ue_path.as_deref().is_some_and(|p| py_path(p).is_none()));
+        if !need_py && !need_ue {
             return None;
         }
         let p = self.proc.clone()?;
-        self.ue_view.engine(&p).ok()
+        Some(NameCtx {
+            ue: if need_ue { self.ue_view.engine(&p).ok() } else { None },
+            py: if need_py { self.py_state.engine(&p).ok() } else { None },
+        })
+    }
+
+    fn py_engine(&mut self) -> Result<crate::py::PyCtx, String> {
+        let proc = self.proc.clone().ok_or("Not attached to a game. Use list_games + attach first.")?;
+        self.py_state.engine(&proc)
     }
 
     fn address_list(&mut self, ui: &mut egui::Ui) {
@@ -1371,13 +1423,13 @@ impl App {
                         if commit {
                             if let (Some(bytes), Some(Ok(a))) = (ty.encode(buf), &resolved) {
                                 let p = proc.as_ref().unwrap();
-                                let res = p.write(*a, &bytes);
+                                let res = write_any(p, uectx.as_ref(), up.as_ref(), *a, &bytes);
                                 crate::log!(
                                     "Edit '{}' @ {a:X} ({}) {} -> '{}' : {}",
                                     e.desc, ty.label(), cur, buf,
                                     match &res { Ok(()) => "write OK".to_string(), Err(err) => format!("WRITE FAILED: {err}") }
                                 );
-                                if res.is_ok() {
+                                if res.is_ok() && up.as_deref().and_then(py_path).is_none() {
                                     verify_write(p.clone(), *a, ty, e.desc.clone());
                                     status = Some(format!("Wrote {buf} to {a:X} — see log for read-back"));
                                 }
@@ -1581,6 +1633,7 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Table, "📋 Cheat table / address list");
                 ui.selectable_value(&mut self.tab, Tab::Pointers, "🧭 Pointers");
                 ui.selectable_value(&mut self.tab, Tab::Unreal, "🧩 Unreal");
+                ui.selectable_value(&mut self.tab, Tab::Python, "🐍 Python");
             });
             ui.add_space(2.0);
         });
@@ -1619,6 +1672,16 @@ impl eframe::App for App {
                 }
                 if let Some(s) = self.ue_view.status.take() {
                     self.status = s;
+                }
+            }
+            Tab::Python => {
+                let proc = self.proc.clone();
+                self.py_view.ui(ui, proc.as_ref(), &mut self.py_state);
+                for r in std::mem::take(&mut self.py_view.adds) {
+                    self.status = format!("Added '{}' to the address list (follows {}).", r.desc, r.path);
+                    crate::log!("Python add '{}' {}", r.desc, r.path);
+                    self.add_entry(r.desc, 0, EntryKind::Value { ty: r.ty, address: format!("{:X}", r.addr), offsets: vec![] });
+                    self.entries.last_mut().unwrap().ue_path = Some(format!("py:{}", r.path));
                 }
             }
         });
@@ -1689,6 +1752,10 @@ impl App {
         let proc = self.proc.as_ref().ok_or("not attached")?;
         let r = match t {
             WriteTarget::Ue(w) => crate::ue_view::apply_write(proc, w),
+            WriteTarget::Py { path, value } => match self.py_state.engine(proc) {
+                Ok(py) => py.0.write(path, value).map(|_| ()),
+                Err(e) => Err(anyhow::anyhow!(e)),
+            },
             WriteTarget::Raw { addr, bytes } => proc.write(*addr, bytes),
         };
         match r {
@@ -1730,8 +1797,15 @@ impl App {
                         Err(e) => e,
                     },
                 };
+                let py = match self.proc.clone() {
+                    None => "n/a".to_string(),
+                    Some(p) => match self.py_state.engine(&p) {
+                        Ok(c) => format!("found in {} (use py_roots)", c.0.dll),
+                        Err(_) => "none".into(),
+                    },
+                };
                 Ok(format!(
-                    "Attached: {}\nAnti-cheat guard: {}\nAgent writes: {}\nUnreal reader: {ue}\nAgent scan: {}\nTable entries: {}",
+                    "Attached: {}\nAnti-cheat guard: {}\nAgent writes: {}\nUnreal reader: {ue}\nPython reader: {py}\nAgent scan: {}\nTable entries: {}",
                     if self.proc_label.is_empty() { "no".into() } else { self.proc_label.clone() },
                     if crate::guard::locked() { format!("LOCKDOWN ({})", crate::guard::reason()) } else { "clear".into() },
                     if self.agent_auto_write { "allowed without asking" } else { "each write needs the user's approval" },
@@ -1783,6 +1857,32 @@ impl App {
                     }
                     self.status = format!("Agent added '{desc}' to the table.");
                     Ok(format!("Added '{desc}' ({}) = {address} offsets {}", ty.label(), offsets.join(",")))
+                }
+                Err(e) => Err(e),
+            },
+            "py_roots" => self.py_engine().map(|p| p.0.roots_text()),
+            "py_list" => self.py_engine().and_then(|p| p.0.list(&s("path"), &s("filter"), n("limit", 150) as usize)),
+            "py_search" => self.py_engine().and_then(|p| p.0.search(&s("path"), &s("query"), n("depth", 4).clamp(1, 6) as usize, 200)),
+            "py_find" => self.py_engine().and_then(|p| p.0.find_instances(&s("class"), &s("where"), n("limit", 30) as usize)),
+            "py_paths_to" => self.py_engine().and_then(|p| {
+                let a = u64::from_str_radix(s("address").trim().trim_start_matches('@').trim_start_matches("0x"), 16).map_err(|_| "address must be hex".to_string())?;
+                let v = p.0.paths_to(a, n("depth", 6).clamp(1, 10) as usize, 20);
+                Ok(if v.is_empty() { "No module path found (object is probably owned by native code). Use a '<ClassName>' root instead.".into() } else { v.join("\n") })
+            }),
+            "py_write" => match self.py_engine().and_then(|p| p.0.resolve(&s("path")).map(|r| (p, r))) {
+                Ok((p, r)) => {
+                    let desc = format!("{} : {} → {}", r.path, p.0.short(r.obj), s("value"));
+                    return self.request_write(WriteTarget::Py { path: s("path"), value: s("value") }, desc, reply);
+                }
+                Err(e) => Err(e),
+            },
+            "py_add_to_table" => match self.py_engine().and_then(|p| p.0.leaf(&s("path")).map(|l| (p, l))) {
+                Ok((_, (ty, addr))) => {
+                    let desc = s("description");
+                    self.add_entry(desc.clone(), 0, EntryKind::Value { ty, address: format!("{addr:X}"), offsets: vec![] });
+                    self.entries.last_mut().unwrap().ue_path = Some(format!("py:{}", s("path").trim()));
+                    self.status = format!("Agent added '{desc}' to the table.");
+                    Ok(format!("Added '{desc}' ({}) following {}", ty.label(), s("path").trim()))
                 }
                 Err(e) => Err(e),
             },
@@ -2056,7 +2156,7 @@ impl App {
             }
         };
         if let Some(bytes) = new_bytes {
-            match proc.write(addr, &bytes) {
+            match write_any(&proc, uectx.as_ref(), up.as_ref(), addr, &bytes) {
                 Ok(()) => {
                     // Keep a frozen value frozen at the new value.
                     if let Some(t) = self.freeze.lock().unwrap().targets.get_mut(&id) {
