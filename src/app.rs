@@ -73,6 +73,38 @@ struct FreezeState {
 /// Rewrites frozen values every 50 ms on its own thread, so freezing keeps
 /// working while the window is minimised. Pointer chains are re-resolved
 /// each tick so frozen values follow the player across respawns/level loads.
+/// Name-path table entries are resolved here, off the UI thread, so a big
+/// table never stalls drawing: the UI shows the latest result per entry.
+#[derive(Default)]
+struct ResolveState {
+    proc: Option<Process>,
+    ctx: Option<NameCtx>,
+    /// (entry id, path) to keep resolved; replaced by the UI each frame.
+    jobs: Vec<(u64, String)>,
+    results: HashMap<u64, Result<u64, String>>,
+}
+
+fn spawn_resolver(state: Arc<Mutex<ResolveState>>) {
+    std::thread::Builder::new()
+        .name("table-resolver".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let (proc, ctx, jobs) = {
+                let s = state.lock().unwrap();
+                match (&s.proc, &s.ctx) {
+                    (Some(p), Some(c)) if !s.jobs.is_empty() => (p.clone(), c.clone(), s.jobs.clone()),
+                    _ => continue,
+                }
+            };
+            let mut out = HashMap::new();
+            for (id, path) in jobs {
+                out.insert(id, resolve_any(&proc, Some(&ctx), Some(&path), "", &[]));
+            }
+            state.lock().unwrap().results = out;
+        })
+        .expect("resolver thread");
+}
+
 fn spawn_freezer(state: Arc<Mutex<FreezeState>>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(50));
@@ -264,7 +296,7 @@ pub struct App {
     entries: Vec<Entry>,
     /// Name-path entries: last resolved address per entry id. Re-resolved a
     /// few times a second instead of every frame (paths can be expensive).
-    resolve_cache: HashMap<u64, (Instant, Result<u64, String>)>,
+    resolver: Arc<Mutex<ResolveState>>,
     next_id: u64,
     manual_addr: String,
     manual_ty: ValueType,
@@ -365,7 +397,11 @@ impl App {
             scan_job: None,
             scan_started: Instant::now(),
             entries: Vec::new(),
-            resolve_cache: HashMap::new(),
+            resolver: {
+                let r = Arc::new(Mutex::new(ResolveState::default()));
+                spawn_resolver(r.clone());
+                r
+            },
             next_id: 1,
             manual_addr: String::new(),
             manual_ty: ValueType::I32,
@@ -1323,6 +1359,13 @@ impl App {
     fn address_list(&mut self, ui: &mut egui::Ui) {
         let uectx = self.ue_ctx_if_needed();
         let proc = self.proc.clone();
+        let resolved_now = {
+            let mut r = self.resolver.lock().unwrap();
+            r.proc = proc.clone();
+            r.ctx = uectx.clone();
+            r.jobs = self.entries.iter().filter_map(|e| e.ue_path.clone().map(|p| (e.id, p))).collect();
+            r.results.clone()
+        };
         let mut remove = None;
         let mut ptr_req: Option<(u64, ValueType, String)> = None;
         let mut hk_open: Option<u64> = None;
@@ -1378,14 +1421,8 @@ impl App {
                         if up.is_none() {
                             return resolve_any(p, uectx.as_ref(), None, address, offsets);
                         }
-                        match self.resolve_cache.get(&e.id) {
-                            Some((t, r)) if t.elapsed() < Duration::from_millis(300) => r.clone(),
-                            _ => {
-                                let r = resolve_any(p, uectx.as_ref(), up.as_ref(), address, offsets);
-                                self.resolve_cache.insert(e.id, (Instant::now(), r.clone()));
-                                r
-                            }
-                        }
+                        let _ = p;
+                        resolved_now.get(&e.id).cloned().unwrap_or_else(|| Err("looking it up…".into()))
                     });
                     let (addr_txt, val_bytes) = match &resolved {
                         None => ("—".to_string(), None),
@@ -2015,7 +2052,6 @@ impl App {
                     let mut f = self.freeze.lock().unwrap();
                     for id in &ids {
                         f.targets.remove(id);
-                        self.resolve_cache.remove(id);
                     }
                 }
                 self.entries.retain(|e| !ids.contains(&e.id));

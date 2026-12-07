@@ -207,6 +207,27 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("--ue-bench") {
+        // `--ue-bench <pid> <file with one path per line> [rounds]`: time resolving table paths.
+        let pid: i32 = args[2].parse().expect("pid");
+        let proc = mem::Process::open(pid).expect("open");
+        let paths: Vec<String> = std::fs::read_to_string(&args[3]).expect("paths").lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
+        let rounds: usize = args.get(4).and_then(|r| r.parse().ok()).unwrap_or(5);
+        match ue_view::engine_for(proc) {
+            Ok(e) => {
+                for r in 0..rounds {
+                    let t = std::time::Instant::now();
+                    let ok = paths.iter().filter(|p| e.leaf_addr(p).is_ok()).count();
+                    println!("round {r}: {}/{} resolved in {:.1} ms", ok, paths.len(), t.elapsed().as_secs_f64() * 1000.0);
+                    if let Some(ms) = args.get(5).and_then(|m| m.parse().ok()) {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    }
+                }
+            }
+            Err(err) => println!("load failed: {err}"),
+        }
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--ue-search") {
         // `--ue-search <pid> <path> <query> [depth]`: same as the ue_search MCP tool.
         let pid: i32 = args[2].parse().expect("pid");

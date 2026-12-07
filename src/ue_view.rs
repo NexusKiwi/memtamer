@@ -1019,9 +1019,7 @@ impl UeCtx {
         };
         let p = self
             .ue
-            .all_props(st)
-            .into_iter()
-            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .struct_prop(st, name)
             .ok_or_else(|| format!("no field '{name}' on {}", self.ue.obj_name(st).unwrap_or_default()))?;
         let co = child_offs(&offs, inline, p.offset);
         self.make_node(&p, base + p.offset, co)
@@ -1179,6 +1177,13 @@ impl UeCtx {
         // Reuse the last pick while it still qualifies (re-checked at most
         // 4x a second), so table entries don't search every frame.
         let cached = self.ue.root_cache.lock().unwrap().get(seg).copied();
+        // obj 0 = "nothing matched": don't search again for 2 s.
+        if let Some((0, t)) = cached {
+            if t.elapsed() < std::time::Duration::from_secs(2) {
+                return Err("no live object matches (yet)".into());
+            }
+        }
+        let cached = cached.filter(|c| c.0 != 0);
         if let Some((obj, t)) = cached {
             if t.elapsed() < std::time::Duration::from_millis(250) {
                 let st = self.ue.obj_class(obj).ok_or("object has no class")?;
@@ -1192,7 +1197,7 @@ impl UeCtx {
                 rc.insert(seg.to_string(), (*obj, std::time::Instant::now()));
             }
             Err(_) => {
-                rc.remove(seg);
+                rc.insert(seg.to_string(), (0, std::time::Instant::now()));
             }
         }
         r

@@ -25,6 +25,9 @@ pub struct Ue {
     inst_cache: Mutex<HashMap<String, (std::time::Instant, Vec<u64>)>>,
     /// Class-root selector -> (object it picked, when last checked).
     pub root_cache: Mutex<HashMap<String, (u64, std::time::Instant)>>,
+    /// Struct -> (its first child property, its own properties). Reflection
+    /// data doesn't change at runtime; the child pointer guards reuse.
+    props_cache: Mutex<HashMap<u64, (u64, std::sync::Arc<Vec<Prop>>)>>,
 }
 
 
@@ -127,6 +130,7 @@ impl Ue {
             name_cache: Mutex::new(HashMap::new()),
             inst_cache: Mutex::new(HashMap::new()),
             root_cache: Mutex::new(HashMap::new()),
+            props_cache: Mutex::new(HashMap::new()),
         };
         ue.layout = ue.detect_layout()?;
         Ok(ue)
@@ -444,9 +448,39 @@ impl Ue {
 
     /// Properties declared directly on struct/class `s` (not inherited).
     pub fn own_props(&self, s: u64) -> Vec<Prop> {
+        self.own_props_arc(s).as_ref().clone()
+    }
+
+    /// Own properties of a struct, shared from the cache (no copying).
+    pub fn own_props_arc(&self, s: u64) -> std::sync::Arc<Vec<Prop>> {
+        let first = self.proc.read_ptr(s + self.layout.struct_child_props).unwrap_or(0);
+        if let Some((f0, v)) = self.props_cache.lock().unwrap().get(&s) {
+            if *f0 == first {
+                return v.clone();
+            }
+        }
+        let v = std::sync::Arc::new(self.own_props_uncached(s, first));
+        if first != 0 {
+            self.props_cache.lock().unwrap().insert(s, (first, v.clone()));
+        }
+        v
+    }
+
+    /// The property called `name` on a struct or any of its supers (cached).
+    pub fn struct_prop(&self, mut s: u64, name: &str) -> Option<Prop> {
+        for _ in 0..64 {
+            if let Some(p) = self.own_props_arc(s).iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+                return Some(p.clone());
+            }
+            s = self.super_struct(s)?;
+        }
+        None
+    }
+
+    fn own_props_uncached(&self, _s: u64, first: u64) -> Vec<Prop> {
         let l = &self.layout;
         let mut out = Vec::new();
-        let mut f = self.proc.read_ptr(s + l.struct_child_props).unwrap_or(0);
+        let mut f = first;
         let mut guard = 0;
         while f != 0 && guard < 4096 {
             out.push(self.prop_at(f));
