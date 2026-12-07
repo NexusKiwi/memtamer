@@ -106,6 +106,8 @@ pub fn tool_list() -> Value {
         tool("list_games", "Running Proton/Wine games that memtamer can attach to.", json!({}), &[]),
         tool("attach", "Attach memtamer to a running game by pid (refused if any anti-cheat is running).", json!({"pid": n("process id from list_games")}), &["pid"]),
         tool("ue_roots", "Unreal Engine games: list the starting points for paths (Player character, Player controller, Game instance, Game state, World).", json!({}), &[]),
+        tool("ue_instances", "Unreal: live objects of a class, e.g. placed buildings/containers not reachable from the player ('BP_StorageBoxConstruct_C'). If the name isn't an exact class, lists classes containing it. Use the results as path roots: '<Class>[n]' (order not stable across restarts) or, for restart-proof table entries, '<Class|sub.path>' = first instance where sub.path exists, e.g. '<BP_StorageBoxConstruct_C|Input.ItemStacks[Name=Wood]>.Input.ItemStacks[Name=Wood].Size'.",
+            json!({"class": s("exact class name, or part of one to search class names")}), &["class"]),
         tool("ue_list", "Unreal: list the fields of the object/struct/array at a path, with types and current values. Path example: 'Player character.CharacterInventory.CurrentInventory[7].ChangeableData'. Arrays also accept name selectors: [Field.SubField=Value].",
             json!({"path": s("dotted path starting with a root name; arrays use [index]"), "filter": s("optional: only fields whose name contains this"), "limit": n("max lines, default 150")}), &["path"]),
         tool("ue_search", "Unreal: breadth-first search below a path for fields whose NAME contains the query (e.g. 'stamina', 'health', 'stack'). Returns full paths and current values.",

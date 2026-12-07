@@ -1837,6 +1837,7 @@ impl App {
                 }
             }
             "ue_roots" => self.engine().map(|e| e.roots_text()),
+            "ue_instances" => self.engine().map(|e| e.instances_text(&s("class"))),
             "ue_list" => self.engine().and_then(|e| e.list(&s("path"), &s("filter"), n("limit", 150) as usize)),
             "ue_read" => self.engine().and_then(|e| e.list(&s("path"), "", 150)),
             "ue_search" => self.engine().and_then(|e| e.search(&s("path"), &s("query"), n("depth", 4).clamp(1, 6) as usize)),

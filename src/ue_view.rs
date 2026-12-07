@@ -903,6 +903,7 @@ impl UeCtx {
                 .unwrap_or_else(|| "(none)".into());
             out.push_str(&format!("- {}  ({cls})\n", r.label));
         }
+        out.push_str("- <ClassName>, <ClassName>[n], <ClassName|field.path[=Value]>  (live objects by class, e.g. placed storage)\n");
         out
     }
 
@@ -981,11 +982,11 @@ impl UeCtx {
         let mut depth = 0;
         for c in path.chars() {
             match c {
-                '[' => {
+                '[' | '<' => {
                     depth += 1;
                     cur.push(c);
                 }
-                ']' => {
+                ']' | '>' => {
                     depth -= 1;
                     cur.push(c);
                 }
@@ -1107,6 +1108,9 @@ impl UeCtx {
         let segs = Self::segments(path);
         let mut parts = segs.iter().map(String::as_str);
         let root_name = parts.next().ok_or("empty path")?;
+        let mut node = if root_name.starts_with('<') {
+            self.class_root(root_name)?.1
+        } else {
         let root = self
             .roots
             .iter()
@@ -1114,7 +1118,8 @@ impl UeCtx {
             .ok_or_else(|| format!("unknown root '{root_name}'. Roots: {}", self.roots.iter().map(|r| r.label).collect::<Vec<_>>().join(", ")))?;
         let base = self.c().loc(&root.offs).and_then(|a| self.ue.proc.read_ptr(a).ok()).filter(|&p| p != 0).ok_or("root object is null")?;
         let st = self.ue.obj_class(base).ok_or("root has no class")?;
-        let mut node = UNode::Obj { base, st, offs: root.offs.clone() };
+        UNode::Obj { base, st, offs: root.offs.clone() }
+        };
         for part in parts {
             // "Name", "Name[i]", "Name[Key=Value]", or a bare "[i]" on an array node.
             let (name, idx) = match part.find('[') {
@@ -1144,6 +1149,105 @@ impl UeCtx {
     }
 
     /// Address of the single value at `path` (used to resolve table entries).
+    /// A root naming live objects by class instead of a fixed pointer path:
+    ///   `<Class>`        first instance
+    ///   `<Class>[n]`     n-th instance (order is by address: not stable across restarts)
+    ///   `<Class|sub.path>`       first instance where `sub.path` resolves (e.g. a set entry exists)
+    ///   `<Class|sub.path=Value>` first instance where that value reads as Value
+    /// Returns the object and its node (offsets relative to the object).
+    fn class_root(&self, seg: &str) -> Result<(u64, UNode), String> {
+        let close = seg.rfind('>').ok_or("class root needs a closing '>'")?;
+        let inner = &seg[1..close];
+        let idx = seg[close + 1..].trim().strip_prefix('[').and_then(|r| r.strip_suffix(']'));
+        let (class, cond) = match inner.split_once('|') {
+            Some((c, k)) => (c.trim(), Some(k.trim())),
+            None => (inner.trim(), None),
+        };
+        let pick = |list: &[u64]| -> Option<u64> {
+            let live: Vec<u64> = list.iter().copied().filter(|&o| self.ue.is_instance(o, class)).collect();
+            match (idx, cond) {
+                (Some(i), _) => live.get(i.parse::<usize>().ok()?).copied(),
+                (None, None) => live.first().copied(),
+                (None, Some(c)) => live.into_iter().find(|&o| self.instance_matches(o, c)),
+            }
+        };
+        let obj = pick(&self.ue.instances(class, false))
+            .or_else(|| pick(&self.ue.instances(class, true)))
+            .ok_or_else(|| match cond {
+                Some(c) => format!("no live {class} where {c}"),
+                None => format!("no live {class} (wrong class name, or none in the world right now)"),
+            })?;
+        let st = self.ue.obj_class(obj).ok_or("object has no class")?;
+        Ok((obj, UNode::Obj { base: obj, st, offs: vec![] }))
+    }
+
+    /// Does `cond` ("sub.path" or "sub.path=Value") hold on object `o`?
+    fn instance_matches(&self, o: u64, cond: &str) -> bool {
+        let (sub, want) = match cond.rfind('=') {
+            // '=' inside a [selector] belongs to the path, not the test.
+            Some(i) if cond[i..].find(']').is_none() => (&cond[..i], Some(cond[i + 1..].trim())),
+            _ => (cond, None),
+        };
+        let Some(st) = self.ue.obj_class(o) else { return false };
+        let mut node = UNode::Obj { base: o, st, offs: vec![] };
+        for part in Self::segments(sub) {
+            let (name, idx) = match part.find('[') {
+                Some(p) => (part[..p].trim(), Some(part[p + 1..].trim_end_matches(']'))),
+                None => (part.as_str(), None),
+            };
+            if !name.is_empty() {
+                match self.step_field(&node, name) {
+                    Ok(n) => node = n,
+                    Err(_) => return false,
+                }
+            }
+            if let Some(i) = idx {
+                match self.apply_index(&node, i) {
+                    Ok(n) => node = n,
+                    Err(_) => return false,
+                }
+            }
+        }
+        match (want, &node) {
+            (None, _) => true,
+            (Some(w), UNode::Leaf { loc, prop, .. }) => self.describe(prop, *loc).trim_matches('"').eq_ignore_ascii_case(w),
+            (Some(_), _) => false,
+        }
+    }
+
+    /// Text listing of the live instances of a class, for picking a selector.
+    pub fn instances_text(&self, class: &str) -> String {
+        let list = self.ue.instances(class, true);
+        if list.is_empty() {
+            // Not an exact class with live objects: suggest class names.
+            let want = class.to_ascii_lowercase();
+            let mut names: Vec<String> = (0..self.ue.num_objects())
+                .filter_map(|i| self.ue.object(i))
+                .filter(|&o| {
+                    let k = self.ue.class_name(o);
+                    k == "Class" || k.ends_with("GeneratedClass")
+                })
+                .filter_map(|o| self.ue.obj_name(o))
+                .filter(|n| n.to_ascii_lowercase().contains(&want) && !n.starts_with("Default__") && !n.starts_with("SKEL_"))
+                .collect();
+            names.sort();
+            names.dedup();
+            if names.is_empty() {
+                return format!("No live {class}, and no class names contain '{class}'.");
+            }
+            let mut out = format!("No live {class}. Classes containing '{class}' (with live counts):");
+            for n in names.iter().take(40) {
+                out.push_str(&format!("\n  {n} ({})", self.ue.instances(n, false).len()));
+            }
+            return out;
+        }
+        let mut out = format!("{} live {class} (use <{class}>[n] or <{class}|field.path> as a root):", list.len());
+        for (i, o) in list.iter().enumerate().take(200) {
+            out.push_str(&format!("\n  [{i}] {}", self.ue.obj_name(*o).unwrap_or_default()));
+        }
+        out
+    }
+
     pub fn leaf_addr(&self, path: &str) -> Result<u64, String> {
         match self.resolve(path)? {
             UNode::Leaf { loc, prop, .. } if prop.kind == "BoolProperty" => Ok(loc + self.ue.bool_info(&prop).0),
@@ -1463,7 +1567,15 @@ impl UeCtx {
         } else {
             value_type(&prop).ok_or_else(|| format!("{} can't be a table entry yet", prop.kind))?
         };
-        Ok((ty, self.c().addr_expr(), offs.iter().map(|o| format!("{o:X}")).collect()))
+        // Class roots have no static path: CE gets the object's slot in the
+        // object array (valid this session); memtamer follows the path itself.
+        let addr = if path.trim_start().starts_with('<') {
+            let (obj, _) = self.class_root(Self::segments(path).first().map(String::as_str).unwrap_or(""))?;
+            format!("{:X}", self.ue.object_slot(obj).ok_or("object slot not found")?)
+        } else {
+            self.c().addr_expr()
+        };
+        Ok((ty, addr, offs.iter().map(|o| format!("{o:X}")).collect()))
     }
 
 }

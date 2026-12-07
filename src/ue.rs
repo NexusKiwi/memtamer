@@ -21,6 +21,8 @@ pub struct Ue {
     pub main_module: String,
     pub layout: Layout,
     name_cache: Mutex<HashMap<u32, String>>,
+    /// Live instances per class name (lower-case), with when they were listed.
+    inst_cache: Mutex<HashMap<String, (std::time::Instant, Vec<u64>)>>,
 }
 
 /// Offsets that differ between engine versions/builds; probed at startup.
@@ -120,6 +122,7 @@ impl Ue {
             main_module,
             layout: Layout::default(),
             name_cache: Mutex::new(HashMap::new()),
+            inst_cache: Mutex::new(HashMap::new()),
         };
         ue.layout = ue.detect_layout()?;
         Ok(ue)
@@ -282,6 +285,44 @@ impl Ue {
                 self.obj_name(c).filter(|s| s.eq_ignore_ascii_case(class)).map(|_| o)
             })
             .collect()
+    }
+
+    /// Live instances of a class (exact class name, class defaults skipped),
+    /// cached for a few seconds: table entries resolve every frame.
+    /// `refresh` forces a new listing (e.g. the cached ones went stale).
+    pub fn instances(&self, class: &str, refresh: bool) -> Vec<u64> {
+        let key = class.to_ascii_lowercase();
+        if !refresh {
+            if let Some((t, v)) = self.inst_cache.lock().unwrap().get(&key) {
+                if t.elapsed() < std::time::Duration::from_secs(10) {
+                    return v.clone();
+                }
+            }
+        }
+        let mut v: Vec<u64> = self
+            .find_by_class(class)
+            .into_iter()
+            .filter(|&o| !self.obj_name(o).is_some_and(|n| n.starts_with("Default__")))
+            .collect();
+        v.sort_unstable();
+        self.inst_cache.lock().unwrap().insert(key, (std::time::Instant::now(), v.clone()));
+        v
+    }
+
+    /// True while `o` is still a live object of class `class`.
+    pub fn is_instance(&self, o: u64, class: &str) -> bool {
+        self.obj_class(o).and_then(|c| self.obj_name(c)).is_some_and(|n| n.eq_ignore_ascii_case(class))
+    }
+
+    /// The object-array slot holding `o` (a static-ish address CE can deref).
+    pub fn object_slot(&self, o: u64) -> Option<u64> {
+        let mut b = [0u8; 4];
+        self.proc.read(o + 0xC, &mut b).ok()?;
+        let i = u32::from_le_bytes(b) as u64;
+        let objects = self.proc.read_ptr(self.obj_array).ok()?;
+        let chunk = self.proc.read_ptr(objects + (i / 65536) * 8).ok().filter(|&c| c != 0)?;
+        let slot = chunk + (i % 65536) * self.item_size;
+        (self.proc.read_ptr(slot).ok()? == o).then_some(slot)
     }
 
     /// Every static slot in the exe that holds a pointer to `target`.
