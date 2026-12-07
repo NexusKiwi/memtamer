@@ -434,6 +434,48 @@ fn cli_ue(a: &[String]) {
                 }
             }
         }
+        "dtrows" => {
+            // DataTable rows: RowStruct @+0x28, RowMap TMap<FName, uint8*> @+0x30
+            // (sparse elements of 0x18: key FName, row ptr, hash links).
+            let Some(dt) = ue.find_by_class("DataTable").into_iter().find(|&o| ue.obj_name(o).as_deref() == Some(arg.as_str())) else {
+                return println!("no DataTable named {arg}");
+            };
+            let rs = ue.proc.read_ptr(dt + 0x28).unwrap_or(0);
+            let props = ue.all_props(rs);
+            println!("# {} rows of {}", arg, ue.obj_name(rs).unwrap_or_default());
+            for (_, e) in ue.sparse_slots(dt + 0x30, 0x18, 100_000) {
+                let key = ue.fname(e).unwrap_or_default();
+                let row = ue.proc.read_ptr(e + 8).unwrap_or(0);
+                let mut cols = vec![key];
+                for p in &props {
+                    let a = row + p.offset;
+                    let v = match p.kind.as_str() {
+                        "NameProperty" => ue.fname(a).unwrap_or_default(),
+                        "IntProperty" => ue.proc.read_ptr(a).map(|x| (x as u32 as i32).to_string()).unwrap_or_default(),
+                        "EnumProperty" | "ByteProperty" => {
+                            let v = ue.proc.read_ptr(a).map(|x| x as u8 as i64).unwrap_or(0);
+                            ue.prop_enum(p).and_then(|en| ue.enum_name(en, v)).unwrap_or(v.to_string())
+                        }
+                        "ArrayProperty" => {
+                            let Some(inner) = ue.array_inner(p) else { continue };
+                            let data = ue.proc.read_ptr(a).unwrap_or(0);
+                            let n = ue.proc.read_ptr(a + 8).map(|x| x as u32).unwrap_or(0).min(64);
+                            let en = ue.prop_enum(&inner);
+                            (0..n as u64)
+                                .map(|i| {
+                                    let v = ue.proc.read_ptr(data + i * inner.elem_size as u64).map(|x| x as u8 as i64).unwrap_or(0);
+                                    en.and_then(|en| ue.enum_name(en, v)).unwrap_or(v.to_string())
+                                })
+                                .collect::<Vec<_>>()
+                                .join("+")
+                        }
+                        _ => continue,
+                    };
+                    cols.push(format!("{}={v}", p.name));
+                }
+                println!("{}", cols.join("\t"));
+            }
+        }
         "inst" => {
             for o in ue.find_by_class(&arg).into_iter().take(30) {
                 println!("{o:X} {}", ue.full_name(o));
