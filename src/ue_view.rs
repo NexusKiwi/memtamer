@@ -1102,6 +1102,26 @@ impl UeCtx {
     /// Like resolve, also reporting whether the path goes through a map key
     /// or set entry (those must not be written: the hash would go stale).
     fn resolve_ex(&self, path: &str) -> Result<(UNode, bool), String> {
+        // "A || B": the first alternative that resolves (e.g. an item in the
+        // player's inventory, else in whichever container holds it now).
+        if path.contains("||") {
+            let mut errs = Vec::new();
+            for alt in path.split("||") {
+                match self.resolve_one(alt.trim()) {
+                    Ok(r) => return Ok(r),
+                    Err(e) => errs.push(e),
+                }
+            }
+            return Err(if errs.iter().all(|e| e.starts_with("no live") || e.starts_with("no entry")) {
+                "not found anywhere right now".into()
+            } else {
+                errs.join("; ")
+            });
+        }
+        self.resolve_one(path)
+    }
+
+    fn resolve_one(&self, path: &str) -> Result<(UNode, bool), String> {
         let mut frozen = false;
         let mut in_set = false;
         let mut set_field = false; // a field step happened inside a set element
@@ -1156,6 +1176,29 @@ impl UeCtx {
     ///   `<Class|sub.path=Value>` first instance where that value reads as Value
     /// Returns the object and its node (offsets relative to the object).
     fn class_root(&self, seg: &str) -> Result<(u64, UNode), String> {
+        // Reuse the last pick while it still qualifies (re-checked at most
+        // 4x a second), so table entries don't search every frame.
+        let cached = self.ue.root_cache.lock().unwrap().get(seg).copied();
+        if let Some((obj, t)) = cached {
+            if t.elapsed() < std::time::Duration::from_millis(250) {
+                let st = self.ue.obj_class(obj).ok_or("object has no class")?;
+                return Ok((obj, UNode::Obj { base: obj, st, offs: vec![] }));
+            }
+        }
+        let r = self.class_root_pick(seg, cached.map(|c| c.0));
+        let mut rc = self.ue.root_cache.lock().unwrap();
+        match &r {
+            Ok((obj, _)) => {
+                rc.insert(seg.to_string(), (*obj, std::time::Instant::now()));
+            }
+            Err(_) => {
+                rc.remove(seg);
+            }
+        }
+        r
+    }
+
+    fn class_root_pick(&self, seg: &str, prev: Option<u64>) -> Result<(u64, UNode), String> {
         let close = seg.rfind('>').ok_or("class root needs a closing '>'")?;
         let inner = &seg[1..close];
         let idx = seg[close + 1..].trim().strip_prefix('[').and_then(|r| r.strip_suffix(']'));
@@ -1163,6 +1206,13 @@ impl UeCtx {
             Some((c, k)) => (c.trim(), Some(k.trim())),
             None => (inner.trim(), None),
         };
+        // Keep the previous object if it still qualifies (stable choice).
+        if let (Some(o), None) = (prev, idx) {
+            if self.ue.is_instance(o, class) && cond.is_none_or(|c| self.instance_matches(o, c)) {
+                let st = self.ue.obj_class(o).ok_or("object has no class")?;
+                return Ok((o, UNode::Obj { base: o, st, offs: vec![] }));
+            }
+        }
         let pick = |list: &[u64]| -> Option<u64> {
             let live: Vec<u64> = list.iter().copied().filter(|&o| self.ue.is_instance(o, class)).collect();
             match (idx, cond) {
@@ -1569,8 +1619,9 @@ impl UeCtx {
         };
         // Class roots have no static path: CE gets the object's slot in the
         // object array (valid this session); memtamer follows the path itself.
-        let addr = if path.trim_start().starts_with('<') {
-            let (obj, _) = self.class_root(Self::segments(path).first().map(String::as_str).unwrap_or(""))?;
+        let live = path.split("||").map(str::trim).find(|p| self.resolve_one(p).is_ok()).unwrap_or(path);
+        let addr = if live.starts_with('<') {
+            let (obj, _) = self.class_root(Self::segments(live).first().map(String::as_str).unwrap_or(""))?;
             format!("{:X}", self.ue.object_slot(obj).ok_or("object slot not found")?)
         } else {
             self.c().addr_expr()

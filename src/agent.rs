@@ -140,6 +140,8 @@ pub fn tool_list() -> Value {
         tool("write_value", "Write a value at an address (needs user approval).",
             json!({"address": s("hex address or expression"), "type": s("value type"), "value": s("new value")}), &["address", "type", "value"]),
         tool("table_list", "List the user's address list / cheat table entries with live values.", json!({}), &[]),
+        tool("table_remove", "Remove table entries whose description contains the text (case-insensitive); '*' removes all.",
+            json!({"description": s("text to match, or *")}), &["description"]),
         tool("table_add", "Add an address or pointer entry to the user's table.",
             json!({"address": s("address expression"), "offsets": json!({"type": "array", "items": {"type": "string"}, "description": "hex offsets, applied in order"}), "type": s("value type"), "description": s("name")}), &["address", "type", "description"])
     ])

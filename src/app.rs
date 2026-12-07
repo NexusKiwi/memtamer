@@ -262,6 +262,9 @@ pub struct App {
 
     // address list
     entries: Vec<Entry>,
+    /// Name-path entries: last resolved address per entry id. Re-resolved a
+    /// few times a second instead of every frame (paths can be expensive).
+    resolve_cache: HashMap<u64, (Instant, Result<u64, String>)>,
     next_id: u64,
     manual_addr: String,
     manual_ty: ValueType,
@@ -362,6 +365,7 @@ impl App {
             scan_job: None,
             scan_started: Instant::now(),
             entries: Vec::new(),
+            resolve_cache: HashMap::new(),
             next_id: 1,
             manual_addr: String::new(),
             manual_ty: ValueType::I32,
@@ -1370,7 +1374,19 @@ impl App {
                     let EntryKind::Value { ty, address, offsets } = &e.kind else { unreachable!() };
                     let ty = *ty;
                     let up = e.ue_path.clone();
-                    let resolved = proc.as_ref().map(|p| resolve_any(p, uectx.as_ref(), up.as_ref(), address, offsets));
+                    let resolved = proc.as_ref().map(|p| {
+                        if up.is_none() {
+                            return resolve_any(p, uectx.as_ref(), None, address, offsets);
+                        }
+                        match self.resolve_cache.get(&e.id) {
+                            Some((t, r)) if t.elapsed() < Duration::from_millis(300) => r.clone(),
+                            _ => {
+                                let r = resolve_any(p, uectx.as_ref(), up.as_ref(), address, offsets);
+                                self.resolve_cache.insert(e.id, (Instant::now(), r.clone()));
+                                r
+                            }
+                        }
+                    });
                     let (addr_txt, val_bytes) = match &resolved {
                         None => ("—".to_string(), None),
                         Some(Ok(a)) => {
@@ -1982,6 +1998,30 @@ impl App {
                     })
                     .collect();
                 Ok(if lines.is_empty() { "Table is empty.".into() } else { lines.join("\n") })
+            }
+            "table_remove" => {
+                let want = s("description");
+                let all = want.trim() == "*";
+                let ids: Vec<u64> = self
+                    .entries
+                    .iter()
+                    .filter(|e| all || e.desc.to_lowercase().contains(&want.to_lowercase()))
+                    .map(|e| e.id)
+                    .collect();
+                if want.trim().is_empty() || ids.is_empty() {
+                    return Some(Ok(format!("No entries match '{want}'.")));
+                }
+                {
+                    let mut f = self.freeze.lock().unwrap();
+                    for id in &ids {
+                        f.targets.remove(id);
+                        self.resolve_cache.remove(id);
+                    }
+                }
+                self.entries.retain(|e| !ids.contains(&e.id));
+                self.hk_dirty_since = Some(Instant::now());
+                self.status = format!("Agent removed {} table entries.", ids.len());
+                Ok(format!("Removed {} entries.", ids.len()))
             }
             "table_add" => {
                 let Some(ty) = parse_type(&s("type")) else { return Some(Err("bad type".into())) };

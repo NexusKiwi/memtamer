@@ -122,6 +122,14 @@ pub fn read_mem(_pid: i32, h: &OsHandle, addr: u64, buf: &mut [u8]) -> bool {
     ok != 0 && n == buf.len()
 }
 
+/// Read one u64 at each address (0 where unreadable).
+pub fn read_qwords(pid: i32, h: &OsHandle, addrs: &[u64], out: &mut [u64]) {
+    for (a, o) in addrs.iter().zip(out.iter_mut()) {
+        let mut b = [0u8; 8];
+        *o = if read_mem(pid, h, *a, &mut b) { u64::from_le_bytes(b) } else { 0 };
+    }
+}
+
 pub fn write_mem(pid: i32, h: &OsHandle, addr: u64, buf: &[u8]) -> Result<()> {
     if !h.0.valid() {
         bail!("pid {pid} is not open for writing");

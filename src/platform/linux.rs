@@ -28,6 +28,27 @@ pub fn read_mem(pid: i32, _h: &OsHandle, addr: u64, buf: &mut [u8]) -> bool {
     n >= 0 && n as usize == buf.len()
 }
 
+/// Read one u64 at each address (0 where unreadable), batched: one
+/// process_vm_readv per 1024 addresses instead of one syscall each.
+pub fn read_qwords(pid: i32, _h: &OsHandle, addrs: &[u64], out: &mut [u64]) {
+    const BATCH: usize = 1024; // IOV_MAX
+    let mut i = 0;
+    while i < addrs.len() {
+        let end = (i + BATCH).min(addrs.len());
+        let local = libc::iovec { iov_base: out[i..end].as_mut_ptr() as *mut _, iov_len: (end - i) * 8 };
+        let remote: Vec<libc::iovec> = addrs[i..end].iter().map(|&a| libc::iovec { iov_base: a as *mut _, iov_len: 8 }).collect();
+        let n = unsafe { libc::process_vm_readv(pid, &local, 1, remote.as_ptr(), remote.len() as _, 0) };
+        // The kernel stops at the first unreadable address: zero it, resume after.
+        let done = if n < 0 { 0 } else { n as usize / 8 };
+        if i + done < end {
+            out[i + done] = 0;
+            i += done + 1;
+        } else {
+            i = end;
+        }
+    }
+}
+
 pub fn write_mem(pid: i32, _h: &OsHandle, addr: u64, buf: &[u8]) -> Result<()> {
     let local = libc::iovec { iov_base: buf.as_ptr() as *mut _, iov_len: buf.len() };
     let remote = libc::iovec { iov_base: addr as *mut _, iov_len: buf.len() };

@@ -23,7 +23,10 @@ pub struct Ue {
     name_cache: Mutex<HashMap<u32, String>>,
     /// Live instances per class name (lower-case), with when they were listed.
     inst_cache: Mutex<HashMap<String, (std::time::Instant, Vec<u64>)>>,
+    /// Class-root selector -> (object it picked, when last checked).
+    pub root_cache: Mutex<HashMap<String, (u64, std::time::Instant)>>,
 }
+
 
 /// Offsets that differ between engine versions/builds; probed at startup.
 #[derive(Clone, Debug)]
@@ -123,6 +126,7 @@ impl Ue {
             layout: Layout::default(),
             name_cache: Mutex::new(HashMap::new()),
             inst_cache: Mutex::new(HashMap::new()),
+            root_cache: Mutex::new(HashMap::new()),
         };
         ue.layout = ue.detect_layout()?;
         Ok(ue)
@@ -275,32 +279,56 @@ impl Ue {
     }
 
     /// All live instances whose class (exactly) has the given name.
+    /// Every live object pointer, read a whole chunk of the object array at a time.
+    pub fn all_objects(&self) -> Vec<u64> {
+        let n = self.num_objects() as u64;
+        let Ok(objects) = self.proc.read_ptr(self.obj_array) else { return vec![] };
+        let mut out = Vec::with_capacity(n as usize);
+        for c in 0..n.div_ceil(65536) {
+            let Ok(chunk) = self.proc.read_ptr(objects + c * 8) else { continue };
+            if chunk == 0 {
+                continue;
+            }
+            let count = (n - c * 65536).min(65536) as usize;
+            let mut buf = vec![0u8; count * self.item_size as usize];
+            if self.proc.read(chunk, &mut buf).is_err() {
+                continue;
+            }
+            out.extend(buf.chunks_exact(self.item_size as usize).map(|it| u64::from_le_bytes(it[..8].try_into().unwrap())).filter(|&o| o != 0));
+        }
+        out
+    }
+
+    /// Objects whose class is named `class`. Batched reads: a few hundred
+    /// syscalls for the whole object array, and each distinct class's name
+    /// is looked up once.
     pub fn find_by_class(&self, class: &str) -> Vec<u64> {
-        let n = self.num_objects();
-        (0..n)
-            .into_par_iter()
-            .filter_map(|i| {
-                let o = self.object(i)?;
-                let c = self.obj_class(o)?;
-                self.obj_name(c).filter(|s| s.eq_ignore_ascii_case(class)).map(|_| o)
-            })
+        let objs = self.all_objects();
+        let addrs: Vec<u64> = objs.iter().map(|o| o + self.layout.obj_class).collect();
+        let classes = self.proc.read_qwords(&addrs);
+        let mut verdict: HashMap<u64, bool> = HashMap::new();
+        objs.into_iter()
+            .zip(classes)
+            .filter(|&(_, c)| c != 0 && *verdict.entry(c).or_insert_with(|| self.obj_name(c).is_some_and(|s| s.eq_ignore_ascii_case(class))))
+            .map(|(o, _)| o)
             .collect()
     }
 
-    /// Live instances of a class (exact class name, class defaults skipped),
-    /// cached for a few seconds: table entries resolve every frame.
-    /// `refresh` forces a new listing (e.g. the cached ones went stale).
+    /// Live instances of a class (exact class name, class defaults skipped).
+    /// A full object-array scan is expensive (hundreds of thousands of
+    /// objects), so listings are cached for 30 s and `refresh` (the cached
+    /// ones went stale / nothing matched) rescans at most every 5 s.
     pub fn instances(&self, class: &str, refresh: bool) -> Vec<u64> {
+        use std::time::Duration;
         let key = class.to_ascii_lowercase();
-        if !refresh {
-            if let Some((t, v)) = self.inst_cache.lock().unwrap().get(&key) {
-                if t.elapsed() < std::time::Duration::from_secs(10) {
-                    return v.clone();
-                }
+        if let Some((t, v)) = self.inst_cache.lock().unwrap().get(&key) {
+            let max_age = if refresh { Duration::from_secs(5) } else { Duration::from_secs(30) };
+            if t.elapsed() < max_age {
+                return v.clone();
             }
         }
-        let mut v: Vec<u64> = self
-            .find_by_class(class)
+        let found = self.find_by_class(class);
+        let mut v: Vec<u64> = found
             .into_iter()
             .filter(|&o| !self.obj_name(o).is_some_and(|n| n.starts_with("Default__")))
             .collect();

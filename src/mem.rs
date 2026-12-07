@@ -105,6 +105,15 @@ impl Process {
         Ok(())
     }
 
+    /// Read a u64 at each address, batched (0 where unreadable).
+    pub fn read_qwords(&self, addrs: &[u64]) -> Vec<u64> {
+        let mut out = vec![0u64; addrs.len()];
+        if !crate::guard::locked() {
+            platform::read_qwords(self.pid, &self.os, addrs, &mut out);
+        }
+        out
+    }
+
     pub fn write(&self, addr: u64, buf: &[u8]) -> Result<()> {
         if crate::guard::locked() {
             bail!("anti-cheat lockdown");
