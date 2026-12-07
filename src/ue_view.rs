@@ -168,6 +168,9 @@ pub struct UeView {
     /// >0 while drawing map keys / set elements: shown read-only, because
     /// changing them without rehashing breaks the game's lookups.
     frozen: u32,
+    /// >0 while drawing set elements: the element is the hash key, but plain
+    /// counters inside it (see `payload_field`) stay editable.
+    set_frozen: u32,
     pub adds: Vec<AddRequest>,
     pub status: Option<String>,
 }
@@ -183,6 +186,7 @@ impl Default for UeView {
             filter: String::new(),
             edit: None,
             frozen: 0,
+            set_frozen: 0,
             adds: Vec::new(),
             status: None,
         }
@@ -458,13 +462,13 @@ impl UeView {
             let ok = ue.proc.read(loc + boff, &mut b).is_ok();
             let mut v = b[0] & mask != 0;
             ui.horizontal(|ui| {
-                if ui.add_enabled(ok && self.frozen == 0, egui::Checkbox::new(&mut v, label)).changed() {
+                if ui.add_enabled(ok && self.frozen == 0 && self.set_frozen == 0, egui::Checkbox::new(&mut v, label)).changed() {
                     let nb = if v { b[0] | mask } else { b[0] & !mask };
                     let r = ue.proc.write(loc + boff, &[nb]);
                     crate::log!("UE toggle {path} -> {v} : {}", if r.is_ok() { "OK" } else { "FAILED" });
                 }
                 // Whole-byte bools can be table entries (Byte, 0/1); packed bitfields can't.
-                if mask == 0xFF && boff == 0 && self.frozen == 0 && ui.small_button("＋").on_hover_text("Add to cheat table (as a 0/1 byte)").clicked() {
+                if mask == 0xFF && boff == 0 && self.frozen == 0 && self.set_frozen == 0 && ui.small_button("＋").on_hover_text("Add to cheat table (as a 0/1 byte)").clicked() {
                     let segs: Vec<&str> = path.split('.').collect();
                     self.adds.push(AddRequest {
                         desc: segs[segs.len().saturating_sub(3)..].join("."),
@@ -476,7 +480,8 @@ impl UeView {
                 }
             });
         } else if let Some(ty) = value_type(p) {
-            self.value_row(ui, ctx, loc, ty, offs, path, sel, label, kind);
+            let locked = self.frozen > 0 || (self.set_frozen > 0 && !payload_field(p));
+            self.value_row(ui, ctx, loc, ty, offs, path, sel, label, kind, locked);
         } else {
             let shown = match kind {
                 "NameProperty" => ue.fname(loc).unwrap_or_default(),
@@ -527,10 +532,13 @@ impl UeView {
                         Some(k) if !k.starts_with('=') => format!("{s}[{k}]"),
                         _ => format!("{s}[{i}]"),
                     });
-                    self.frozen += 1;
+                    // Struct elements: counters inside stay editable. Plain
+                    // elements (Set<int>, Set<FName>) are the key itself.
+                    let struct_elem = info.key.kind == "StructProperty";
+                    if struct_elem { self.set_frozen += 1 } else { self.frozen += 1 }
                     let lab = if matches!(info.key.kind.as_str(), "StructProperty") || is_object(&info.key.kind) { format!("[{i}] {ktext}") } else { format!("[{i}]") };
                     self.prop_row(ui, ctx, eloc, &kp, &eo, &epath, esel.as_deref(), &lab, depth + 1);
-                    self.frozen -= 1;
+                    if struct_elem { self.set_frozen -= 1 } else { self.frozen -= 1 }
                     continue;
                 };
                 let mut vp = v.clone();
@@ -604,7 +612,7 @@ impl UeView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn value_row(&mut self, ui: &mut egui::Ui, ctx: &Ctx, loc: u64, ty: ValueType, offs: &[u64], path: &str, sel: Option<&str>, label: &str, kind: &str) {
+    fn value_row(&mut self, ui: &mut egui::Ui, ctx: &Ctx, loc: u64, ty: ValueType, offs: &[u64], path: &str, sel: Option<&str>, label: &str, kind: &str, locked: bool) {
         let ue = &ctx.ue;
         let mut b = [0u8; 8];
         let cur = ue.proc.read(loc, &mut b[..ty.size()]).map(|_| ty.format(&b)).unwrap_or_else(|_| "??".into());
@@ -612,8 +620,8 @@ impl UeView {
             ui.label(label);
             ui.weak(kind.trim_end_matches("Property"));
             let editing = matches!(&self.edit, Some((a, _)) if *a == loc);
-            if self.frozen > 0 {
-                ui.label(RichText::new(&cur).monospace()).on_hover_text("Map keys and set entries are read-only");
+            if locked {
+                ui.label(RichText::new(&cur).monospace()).on_hover_text("Map keys and the identifying fields of set entries are read-only");
                 return;
             }
             if editing {
@@ -1094,6 +1102,8 @@ impl UeCtx {
     /// or set entry (those must not be written: the hash would go stale).
     fn resolve_ex(&self, path: &str) -> Result<(UNode, bool), String> {
         let mut frozen = false;
+        let mut in_set = false;
+        let mut set_field = false; // a field step happened inside a set element
         let segs = Self::segments(path);
         let mut parts = segs.iter().map(String::as_str);
         let root_name = parts.next().ok_or("empty path")?;
@@ -1113,16 +1123,22 @@ impl UeCtx {
             };
             if !name.is_empty() {
                 frozen |= matches!(node, UNode::Pair { .. }) && name.eq_ignore_ascii_case("key");
+                set_field |= in_set;
                 node = self.step_field(&node, name)?;
             }
             match idx {
                 Some(i) => {
-                    frozen |= matches!(&node, UNode::Map { info, .. } if info.value.is_none());
+                    in_set |= matches!(&node, UNode::Map { info, .. } if info.value.is_none());
                     node = self.apply_index(&node, i)?
                 }
                 None if name.is_empty() => return Err("empty path segment".into()),
                 None => {}
             }
+        }
+        // Inside a set element only plain counters may change: identifying
+        // fields (names, ids, enums, objects) feed the element's hash.
+        if in_set && !(set_field && matches!(&node, UNode::Leaf { prop, .. } if payload_field(prop))) {
+            frozen = true;
         }
         Ok((node, frozen))
     }
@@ -1416,7 +1432,7 @@ impl UeCtx {
     pub fn plan_write(&self, path: &str, value: &str) -> Result<WritePlan, String> {
         let (node, frozen) = self.resolve_ex(path)?;
         if frozen {
-            return Err("map keys and set entries can't be written (the game's hash lookup would break); write the entry's Value instead".into());
+            return Err("map keys and the identifying fields of set entries (names, ids, enums) can't be written (the game's hash lookup would break); write a map entry's Value or a set entry's counter instead".into());
         }
         let UNode::Leaf { loc, prop, .. } = node else {
             return Err(format!("{path} is not a single value"));
@@ -1434,7 +1450,7 @@ impl UeCtx {
     pub fn table_entry(&self, path: &str) -> Result<(ValueType, String, Vec<String>), String> {
         let (node, frozen) = self.resolve_ex(path)?;
         if frozen {
-            return Err("map keys and set entries can't be table entries; use the entry's Value".into());
+            return Err("map keys and the identifying fields of set entries can't be table entries; use a map entry's Value or a set entry's counter".into());
         }
         let UNode::Leaf { prop, offs, .. } = node else {
             return Err(format!("{path} is not a single value"));
@@ -1469,4 +1485,17 @@ pub fn apply_write(proc: &Process, w: &WritePlan) -> anyhow::Result<()> {
 pub fn engine_for(proc: Process) -> Result<UeCtx, String> {
     let l = load(proc)?;
     Ok(UeCtx { ue: l.ue, gworld: l.gworld, roots: l.roots })
+}
+
+/// A field of a set element that is safe to change in place: a plain number
+/// that is not an identifier. Set hashes are built from identity (item name,
+/// quality, id), never from counts like stack size or durability.
+fn payload_field(p: &Prop) -> bool {
+    let numeric = matches!(
+        p.kind.as_str(),
+        "IntProperty" | "UInt32Property" | "Int64Property" | "UInt64Property" | "Int16Property" | "UInt16Property" | "FloatProperty" | "DoubleProperty"
+    );
+    let n = p.name.to_lowercase();
+    let ident = n == "id" || n.ends_with("id") || ["key", "guid", "hash", "index", "type", "name", "handle", "seed"].iter().any(|w| n.contains(w));
+    numeric && !ident
 }
