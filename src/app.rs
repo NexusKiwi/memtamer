@@ -341,6 +341,10 @@ pub struct App {
     hk_editor: Option<HkEditor>,
     hk_sound: bool,
     hk_notify: bool,
+    /// Table: hide value entries that don't currently point at anything.
+    hide_unresolved: bool,
+    /// Table: only show entries whose description contains this.
+    list_filter: String,
     access: crate::perms::Access,
 }
 
@@ -432,6 +436,8 @@ impl App {
             hk_editor: None,
             hk_sound: load_setting("hotkey_sound", true),
             hk_notify: load_setting("hotkey_notify", false),
+            hide_unresolved: load_setting("hide_unresolved", false),
+            list_filter: String::new(),
             access: crate::perms::check(),
         };
         crate::log!("memory access: ptrace_scope={} cap={} -> {:?}", crate::perms::ptrace_scope(), crate::perms::has_ptrace_cap(), app.access);
@@ -1373,6 +1379,58 @@ impl App {
         let mut status = None;
         let mut script_toggles: Vec<(u64, bool)> = Vec::new();
 
+        // Resolve every value entry up front, so rows can be hidden before drawing.
+        let rows: Vec<Row> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let EntryKind::Value { ty, address, offsets } = &e.kind else { return (None, None) };
+                let resolved = proc.as_ref().map(|p| match &e.ue_path {
+                    None => resolve_any(p, uectx.as_ref(), None, address, offsets),
+                    Some(_) => resolved_now.get(&e.id).cloned().unwrap_or_else(|| Err("looking it up…".into())),
+                });
+                let bytes = match &resolved {
+                    Some(Ok(a)) => {
+                        let mut b = [0u8; 8];
+                        proc.as_ref().unwrap().read(*a, &mut b[..ty.size()]).is_ok().then_some(b)
+                    }
+                    _ => None,
+                };
+                (resolved, bytes)
+            })
+            .collect();
+
+        let mut hide_changed = false;
+        ui.horizontal(|ui| {
+            hide_changed = ui
+                .checkbox(&mut self.hide_unresolved, "Hide empty entries")
+                .on_hover_text(
+                    "Hide values that don't point at anything right now, like items you aren't carrying. \
+                     They appear by themselves as soon as they exist in the game.",
+                )
+                .changed();
+            ui.add_space(12.0);
+            ui.label("🔍");
+            ui.add(egui::TextEdit::singleline(&mut self.list_filter).desired_width(200.0).hint_text("search descriptions"));
+            if !self.list_filter.is_empty() && ui.small_button("✖").on_hover_text("Clear search").clicked() {
+                self.list_filter.clear();
+            }
+        });
+        if hide_changed {
+            self.save_settings();
+        }
+        let hide = self.hide_unresolved && proc.is_some();
+        let visible = visible_rows(&self.entries, &rows, hide, &self.list_filter);
+        let hidden = self
+            .entries
+            .iter()
+            .zip(&visible)
+            .filter(|(e, v)| !**v && matches!(e.kind, EntryKind::Value { .. }))
+            .count();
+        if hidden > 0 {
+            ui.weak(format!("{hidden} entries hidden"));
+        }
+
         egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("entries").striped(true).num_columns(6).min_col_width(20.0).show(ui, |ui| {
                 ui.strong("Freeze");
@@ -1383,7 +1441,10 @@ impl App {
                 ui.label("");
                 ui.end_row();
 
-                for e in &mut self.entries {
+                for (i, e) in self.entries.iter_mut().enumerate() {
+                    if !visible[i] {
+                        continue;
+                    }
                     let indent = "    ".repeat(e.depth);
                     match &e.kind {
                         EntryKind::Group => {
@@ -1417,21 +1478,11 @@ impl App {
                     let EntryKind::Value { ty, address, offsets } = &e.kind else { unreachable!() };
                     let ty = *ty;
                     let up = e.ue_path.clone();
-                    let resolved = proc.as_ref().map(|p| {
-                        if up.is_none() {
-                            return resolve_any(p, uectx.as_ref(), None, address, offsets);
-                        }
-                        let _ = p;
-                        resolved_now.get(&e.id).cloned().unwrap_or_else(|| Err("looking it up…".into()))
-                    });
-                    let (addr_txt, val_bytes) = match &resolved {
-                        None => ("—".to_string(), None),
-                        Some(Ok(a)) => {
-                            let mut b = [0u8; 8];
-                            let ok = proc.as_ref().unwrap().read(*a, &mut b[..ty.size()]).is_ok();
-                            (format!("{a:X}"), ok.then_some(b))
-                        }
-                        Some(Err(err)) => (format!("⚠ {err}"), None),
+                    let (resolved, val_bytes) = rows[i].clone();
+                    let addr_txt = match &resolved {
+                        None => "—".to_string(),
+                        Some(Ok(a)) => format!("{a:X}"),
+                        Some(Err(err)) => format!("⚠ {err}"),
                     };
 
                     let was = e.frozen;
@@ -1469,7 +1520,7 @@ impl App {
                     // Value: click to edit, Enter to write.
                     let cur = val_bytes.map(|b| ty.format(&b)).unwrap_or_else(|| "??".into());
                     if let Some(buf) = &mut e.edit {
-                        let r = ui.add(egui::TextEdit::singleline(buf).desired_width(110.0));
+                        let r = ui.add(egui::TextEdit::singleline(buf).desired_width(VALUE_W).min_size(egui::vec2(VALUE_W, VALUE_H)));
                         // Commit when the box loses focus (Enter or clicking away); Escape cancels.
                         let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
                         let commit = r.lost_focus() && !cancel && buf.trim() != cur;
@@ -1514,9 +1565,10 @@ impl App {
                         }
                     } else {
                         let col = if e.frozen { Color32::LIGHT_BLUE } else { ui.visuals().text_color() };
-                        if ui.add(egui::Label::new(RichText::new(&cur).color(col)).sense(egui::Sense::click()))
-                            .on_hover_text("Click to edit")
-                            .clicked()
+                        let cell = egui::Button::new(RichText::new(&cur).color(col).monospace())
+                            .min_size(egui::vec2(VALUE_W, VALUE_H))
+                            .fill(ui.visuals().extreme_bg_color);
+                        if ui.add(cell).on_hover_text("Click to edit · Enter to write · Esc to cancel").clicked()
                         {
                             e.edit = Some(cur.clone());
                         }
@@ -1585,6 +1637,77 @@ impl App {
             self.tab = Tab::Pointers;
         }
     }
+}
+
+/// Size of the click-to-edit value cell (and its edit box).
+const VALUE_W: f32 = 140.0;
+const VALUE_H: f32 = 26.0;
+
+/// Per entry: resolved address (None when detached) and the value's bytes if readable.
+type Row = (Option<Result<u64, String>>, Option<[u8; 8]>);
+
+/// Which address-list rows to draw. `hide` drops value entries that don't point at
+/// anything readable (frozen or in-edit entries stay); `filter` keeps entries whose
+/// description, or an enclosing group's, contains it. Groups show while anything
+/// under them does; notes follow their group.
+fn visible_rows(entries: &[Entry], rows: &[Row], hide: bool, filter: &str) -> Vec<bool> {
+    let f = filter.trim().to_lowercase();
+    if !hide && f.is_empty() {
+        return vec![true; entries.len()];
+    }
+    let n = entries.len();
+    // does the entry or an enclosing group match the search?
+    let mut matched = vec![f.is_empty(); n];
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        while stack.last().is_some_and(|&(d, _)| d >= e.depth) {
+            stack.pop();
+        }
+        let m = f.is_empty() || stack.iter().any(|&(_, m)| m) || e.desc.to_lowercase().contains(&f);
+        matched[i] = m;
+        if matches!(e.kind, EntryKind::Group) {
+            stack.push((e.depth, m));
+        }
+    }
+    let mut vis: Vec<bool> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| match e.kind {
+            EntryKind::Value { .. } => {
+                matched[i] && (!hide || rows[i].1.is_some() || e.frozen || e.edit.is_some() || e.renaming.is_some())
+            }
+            EntryKind::Script { .. } => matched[i],
+            EntryKind::Group | EntryKind::Note(_) => false,
+        })
+        .collect();
+    // groups, innermost first: visible if anything under them is (or, when empty, if it matches)
+    for i in (0..n).rev() {
+        if !matches!(entries[i].kind, EntryKind::Group) {
+            continue;
+        }
+        let d = entries[i].depth;
+        let kids = (i + 1..n).take_while(|&j| entries[j].depth > d);
+        let mut any_kid = false;
+        let mut shown = false;
+        for j in kids {
+            any_kid = true;
+            shown |= vis[j];
+        }
+        vis[i] = shown || (!any_kid && !hide && matched[i]);
+    }
+    // notes follow their nearest enclosing group (top-level notes follow the search only)
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        while stack.last().is_some_and(|&(d, _)| d >= e.depth) {
+            stack.pop();
+        }
+        match e.kind {
+            EntryKind::Group => stack.push((e.depth, vis[i])),
+            EntryKind::Note(_) => vis[i] = stack.last().map_or(!hide && matched[i], |&(_, v)| v),
+            _ => {}
+        }
+    }
+    vis
 }
 
 fn autosave_path() -> PathBuf {
@@ -2163,7 +2286,7 @@ impl App {
     fn save_settings(&self) {
         let p = settings_path();
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(&p, format!("hotkey_sound={}\nhotkey_notify={}\n", self.hk_sound, self.hk_notify));
+        let _ = std::fs::write(&p, format!("hotkey_sound={}\nhotkey_notify={}\nhide_unresolved={}\n", self.hk_sound, self.hk_notify, self.hide_unresolved));
     }
 
     fn feedback(&self, cue: crate::sound::Cue, title: &str, body: String) {
@@ -2384,5 +2507,64 @@ impl App {
         if !open {
             self.hk_editor = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod list_filter_tests {
+    use super::*;
+
+    fn entry(desc: &str, depth: usize, kind: EntryKind) -> Entry {
+        Entry {
+            id: 0, desc: desc.into(), depth, kind, frozen: false, edit: None, renaming: None,
+            raw: None, hotkeys: vec![], ue_path: None, ct_id: None,
+        }
+    }
+    fn val(desc: &str, depth: usize) -> Entry {
+        entry(desc, depth, EntryKind::Value { ty: ValueType::I32, address: "0".into(), offsets: vec![] })
+    }
+    const HIT: Row = (Some(Ok(0x1000)), Some([0; 8]));
+    const MISS: Row = (None, None);
+
+    fn table() -> (Vec<Entry>, Vec<Row>) {
+        let e = vec![
+            entry("Items", 0, EntryKind::Group),     // 0
+            entry("Ores", 1, EntryKind::Group),      // 1
+            val("Nickel ore", 2),                    // 2 carried
+            val("Copper ore", 2),                    // 3 not carried
+            entry("Wood", 1, EntryKind::Group),      // 4
+            entry("tip", 2, EntryKind::Note("n".into())), // 5
+            val("Log", 2),                           // 6 not carried
+            val("Money", 0),                         // 7
+        ];
+        let r = vec![MISS, MISS, HIT, MISS, MISS, MISS, MISS, HIT];
+        (e, r)
+    }
+
+    #[test]
+    fn nothing_hidden_by_default() {
+        let (e, r) = table();
+        assert!(visible_rows(&e, &r, false, "").iter().all(|&v| v));
+    }
+
+    #[test]
+    fn hide_empty_drops_unresolved_and_empty_groups() {
+        let (e, r) = table();
+        assert_eq!(visible_rows(&e, &r, true, ""), [true, true, true, false, false, false, false, true]);
+    }
+
+    #[test]
+    fn frozen_entries_stay() {
+        let (mut e, r) = table();
+        e[6].frozen = true;
+        assert_eq!(visible_rows(&e, &r, true, ""), [true, true, true, false, true, true, true, true]);
+    }
+
+    #[test]
+    fn search_matches_entries_and_group_contents() {
+        let (e, r) = table();
+        assert_eq!(visible_rows(&e, &r, false, "copper"), [true, true, false, true, false, false, false, false]);
+        assert_eq!(visible_rows(&e, &r, false, "WOOD"), [true, false, false, false, true, true, true, false]);
+        assert_eq!(visible_rows(&e, &r, true, "ore"), [true, true, true, false, false, false, false, false]);
     }
 }
