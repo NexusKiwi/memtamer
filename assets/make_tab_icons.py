@@ -4,7 +4,8 @@
 (teal normally, white on the selected tab). Unreal and Python get icons in the
 same style (a cube for engine objects, a snake) rather than their trademarked logos.
 Run: python3 assets/make_tab_icons.py   (needs Pillow; output is committed)
-     add --preview <file.png> to also write a contact sheet."""
+     add --preview <file.png> to also write a contact sheet,
+     and --png docs/icons for the README's teal PNGs."""
 from PIL import Image, ImageDraw
 import math, os, sys
 
@@ -126,6 +127,13 @@ if __name__ == "__main__":
         with open(os.path.join(out_dir, name + ".rgba"), "wb") as fh:
             fh.write(rgba.tobytes())
     print("wrote", ", ".join(f"tabs/{n}.rgba" for n in ICONS))
+    if "--png" in sys.argv:  # teal PNGs for the README
+        d = sys.argv[sys.argv.index("--png") + 1]
+        os.makedirs(d, exist_ok=True)
+        for n, f in ICONS.items():
+            a = f().resize((96, 96), Image.LANCZOS)
+            Image.merge("RGBA", (Image.new("L", a.size, 100), Image.new("L", a.size, 210), Image.new("L", a.size, 200), a)).save(os.path.join(d, n + ".png"))
+        print("wrote README icons to", d)
     if "--preview" in sys.argv:
         p = sys.argv[sys.argv.index("--preview") + 1]
         sheet = Image.new("RGBA", (len(ICONS) * 150 + 20, 230), (24, 25, 32, 255))
