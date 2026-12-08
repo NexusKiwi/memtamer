@@ -90,8 +90,12 @@ pub fn install_desktop_entry() -> Result<String, String> {
     let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/applications");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("memtamer.desktop");
+    // The logo, so the launcher and (on Wayland) the taskbar show it.
+    let icons = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/icons/hicolor/256x256/apps");
+    fs::create_dir_all(&icons).map_err(|e| e.to_string())?;
+    fs::write(icons.join("memtamer.png"), include_bytes!("../assets/memtamer.png")).map_err(|e| e.to_string())?;
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=memtamer\nComment=Game memory scanner and cheat table loader\nExec=\"{}\"\nIcon=applications-games\nTerminal=false\nCategories=Game;\nStartupWMClass=memtamer\n",
+        "[Desktop Entry]\nType=Application\nName=memtamer\nComment=Game memory scanner and cheat table loader\nExec=\"{}\"\nIcon=memtamer\nTerminal=false\nCategories=Game;\nStartupWMClass=memtamer\n",
         exe.display()
     );
     fs::write(&path, entry).map_err(|e| e.to_string())?;

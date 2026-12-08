@@ -351,6 +351,8 @@ pub struct App {
     show_tips: bool,
     /// Top bar group widths from the last frame, to wrap whole groups onto new rows.
     bar_widths: [f32; 4],
+    /// Tab icon textures (assets/tabs), loaded on the first frame.
+    tab_icons: Vec<egui::TextureHandle>,
     access: crate::perms::Access,
 }
 
@@ -458,6 +460,7 @@ impl App {
             zoom: load_setting_f32("ui_zoom", 1.0).clamp(crate::theme::ZOOM_MIN, crate::theme::ZOOM_MAX),
             show_tips: load_setting("show_tips", true),
             bar_widths: [0.0; 4],
+            tab_icons: Vec::new(),
             access: crate::perms::check(),
         };
         crate::log!("memory access: ptrace_scope={} cap={} -> {:?}", crate::perms::ptrace_scope(), crate::perms::has_ptrace_cap(), app.access);
@@ -1768,12 +1771,13 @@ impl App {
     }
 }
 
-const TABS: [(Tab, &str); 5] = [
-    (Tab::Scanner, "🔍 Scanner"),
-    (Tab::Table, "📋 Cheat table"),
-    (Tab::Pointers, "🧭 Pointers"),
-    (Tab::Unreal, "🧩 Unreal"),
-    (Tab::Python, "🐍 Python"),
+/// Tabs: id, label, icon (64x64 white RGBA from assets/make_tab_icons.py).
+const TABS: [(Tab, &str, &[u8]); 5] = [
+    (Tab::Scanner, "Scanner", include_bytes!("../assets/tabs/scanner.rgba")),
+    (Tab::Table, "Cheat table", include_bytes!("../assets/tabs/table.rgba")),
+    (Tab::Pointers, "Pointers", include_bytes!("../assets/tabs/pointers.rgba")),
+    (Tab::Unreal, "Unreal", include_bytes!("../assets/tabs/unreal.rgba")),
+    (Tab::Python, "Python", include_bytes!("../assets/tabs/python.rgba")),
 ];
 
 fn tab_tip(t: Tab) -> &'static str {
@@ -1959,12 +1963,25 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.add_enabled_ui(!locked, |ui| self.top_bar(ui));
             ui.add_space(4.0);
+            if self.tab_icons.is_empty() {
+                self.tab_icons = TABS
+                    .iter()
+                    .map(|(_, name, rgba)| {
+                        let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], rgba);
+                        ui.ctx().load_texture(format!("tab-{name}"), img, egui::TextureOptions::LINEAR)
+                    })
+                    .collect();
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for (t, label) in TABS {
+                for (i, (t, label, _)) in TABS.into_iter().enumerate() {
                     let on = self.tab == t;
                     let text = if on { RichText::new(label).strong().color(Color32::WHITE) } else { RichText::new(label) };
-                    if ui.add(egui::Button::selectable(on, text).min_size(egui::vec2(0.0, 34.0))).on_hover_text(tab_tip(t)).clicked() {
+                    let icon = egui::Image::from_texture(egui::load::SizedTexture::from_handle(&self.tab_icons[i]))
+                        .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                        .tint(if on { Color32::WHITE } else { crate::theme::TEAL_LIGHT });
+                    let b = egui::Button::image_and_text(icon, text).selected(on).frame_when_inactive(on).min_size(egui::vec2(0.0, 34.0));
+                    if ui.add(b).on_hover_text(tab_tip(t)).clicked() {
                         self.tab = t;
                     }
                 }

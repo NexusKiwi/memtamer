@@ -6,6 +6,8 @@ use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, Text
 
 pub const INDIGO: Color32 = Color32::from_rgb(76, 60, 200);
 pub const TEAL: Color32 = Color32::from_rgb(24, 178, 170);
+/// Lighter teal for icons on dark backgrounds.
+pub const TEAL_LIGHT: Color32 = Color32::from_rgb(100, 210, 200);
 pub const GOOD: Color32 = Color32::from_rgb(80, 200, 120);
 pub const FROZEN: Color32 = Color32::from_rgb(130, 190, 255);
 /// Background of the tip strip and the getting-started card.
