@@ -18,6 +18,7 @@ BEGIN
       VALUE "FileVersion", "0.2.0"
       VALUE "ProductVersion", "0.2.0"
       VALUE "OriginalFilename", "memtamer.exe"
+      VALUE "LegalCopyright", "Copyright (c) 2026 NexusKiwi. MIT License."
     END
   END
   BLOCK "VarFileInfo"
