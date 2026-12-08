@@ -18,6 +18,7 @@ mod py;
 mod py_view;
 mod scan;
 mod sound;
+mod theme;
 mod ue;
 mod ue_view;
 mod value;
@@ -280,13 +281,19 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 760.0])
+            .with_inner_size([1180.0, 800.0])
+            .with_min_inner_size([760.0, 520.0])
             .with_app_id("memtamer")
             .with_icon(eframe::egui::IconData { rgba: include_bytes!("../assets/icon-64.rgba").to_vec(), width: 64, height: 64 })
             .with_title(if platform::is_elevated() { "memtamer (administrator)" } else { "memtamer" }),
         ..Default::default()
     };
-    eframe::run_native("memtamer", options, Box::new(|_cc| Ok(Box::new(app::App::new()))))
+    eframe::run_native("memtamer", options, Box::new(|cc| {
+        theme::apply(&cc.egui_ctx);
+        let app = app::App::new();
+        cc.egui_ctx.set_zoom_factor(app.zoom());
+        Ok(Box::new(app))
+    }))
 }
 
 /// Developer/agent test: memtamer --ptrscan <pid> <hex addr> [levels] [max offset hex]

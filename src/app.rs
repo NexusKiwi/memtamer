@@ -345,11 +345,24 @@ pub struct App {
     hide_unresolved: bool,
     /// Table: only show entries whose description contains this.
     list_filter: String,
+    /// UI zoom (View menu / Ctrl +/−), saved between runs.
+    zoom: f32,
+    /// One-line explanation under the tabs.
+    show_tips: bool,
+    /// Top bar group widths from the last frame, to wrap whole groups onto new rows.
+    bar_widths: [f32; 4],
     access: crate::perms::Access,
 }
 
 fn settings_path() -> PathBuf {
     crate::platform::config_dir().join("settings")
+}
+
+fn load_setting_f32(key: &str, default: f32) -> f32 {
+    std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix(&format!("{key}=")).and_then(|v| v.trim().parse().ok())))
+        .unwrap_or(default)
 }
 
 fn load_setting(key: &str, default: bool) -> bool {
@@ -372,6 +385,10 @@ struct PendingWrite {
 }
 
 impl App {
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
     pub fn new() -> Self {
         let freeze = Arc::new(Mutex::new(FreezeState::default()));
         spawn_freezer(freeze.clone());
@@ -438,6 +455,9 @@ impl App {
             hk_notify: load_setting("hotkey_notify", false),
             hide_unresolved: load_setting("hide_unresolved", false),
             list_filter: String::new(),
+            zoom: load_setting_f32("ui_zoom", 1.0).clamp(crate::theme::ZOOM_MIN, crate::theme::ZOOM_MAX),
+            show_tips: load_setting("show_tips", true),
+            bar_widths: [0.0; 4],
             access: crate::perms::check(),
         };
         crate::log!("memory access: ptrace_scope={} cap={} -> {:?}", crate::perms::ptrace_scope(), crate::perms::has_ptrace_cap(), app.access);
@@ -818,75 +838,172 @@ impl App {
     // ------------------------------------------------------------ UI pieces
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Game:");
-            let label = if self.proc_label.is_empty() { "— not attached —".to_string() } else { self.proc_label.clone() };
-            let mut pick: Option<GameProc> = None;
-            egui::ComboBox::new("proc", "").selected_text(label).width(420.0).show_ui(ui, |ui| {
-                if self.running.is_empty() {
-                    ui.weak("No Proton games running");
-                }
-                for g in &self.running {
-                    let name = self.game_name(g.app_id).map(|n| format!("{n} — ")).unwrap_or_default();
-                    if ui.selectable_label(false, format!("{name}{} (pid {})", g.exe, g.pid)).clicked() {
-                        pick = Some(g.clone());
+        // Groups (game, agent, launch, view) wrap as wholes, so a label never ends
+        // up on a different row from its control. Widths come from the last frame.
+        let w = ui.available_width();
+        let gap = ui.spacing().item_spacing.x * 2.0 + 2.0;
+        let mut rows: Vec<Vec<usize>> = vec![vec![]];
+        let mut x = 0.0;
+        for (i, &gw) in self.bar_widths.iter().enumerate() {
+            if x > 0.0 && x + gap + gw > w {
+                rows.push(vec![]);
+                x = 0.0;
+            }
+            x += if x > 0.0 { gap + gw } else { gw };
+            rows.last_mut().unwrap().push(i);
+        }
+        let mut measured = self.bar_widths;
+        for row in rows {
+            ui.horizontal(|ui| {
+                for (k, &i) in row.iter().enumerate() {
+                    if k > 0 {
+                        ui.separator();
                     }
+                    let r = ui.horizontal(|ui| match i {
+                        0 => self.game_picker(ui, w),
+                        1 => self.agent_toggle(ui),
+                        2 => self.launcher(ui, w),
+                        _ => self.view_menu(ui),
+                    });
+                    measured[i] = r.response.rect.width();
                 }
             });
-            if let Some(g) = pick {
-                self.attach(&g);
-            }
-            if self.proc.is_some() {
-                ui.colored_label(Color32::from_rgb(80, 200, 120), "● Attached");
-            } else {
-                ui.colored_label(Color32::GRAY, "○ Not attached");
-            }
-            if self.proc.is_some() && ui.button("Detach").clicked() {
-                self.detach();
-                self.status = "Detached.".into();
-            }
+        }
+        if measured.iter().zip(&self.bar_widths).any(|(a, b)| (a - b).abs() > 0.5) {
+            self.bar_widths = measured;
+            ui.ctx().request_repaint();
+        }
+    }
 
-            ui.separator();
-            let was = self.agent_enabled;
-            ui.checkbox(&mut self.agent_enabled, "🤖 Agent access").on_hover_text(
-                "Let an AI agent (via `memtamer --mcp`) use memtamer. Writes still need your approval unless allowed below.",
-            );
-            if was != self.agent_enabled {
-                crate::log!("agent access {}", if self.agent_enabled { "ENABLED" } else { "disabled" });
+    fn game_picker(&mut self, ui: &mut egui::Ui, w: f32) {
+        ui.label("Game:");
+        let label = if self.proc_label.is_empty() { "— not attached —".to_string() } else { self.proc_label.clone() };
+        let mut pick: Option<GameProc> = None;
+        egui::ComboBox::new("proc", "").selected_text(label).width((w * 0.32).clamp(220.0, 440.0)).show_ui(ui, |ui| {
+            if self.running.is_empty() {
+                ui.weak("No Proton games running");
             }
-            if self.agent_enabled {
-                ui.checkbox(&mut self.agent_auto_write, "writes without asking");
+            for g in &self.running {
+                let name = self.game_name(g.app_id).map(|n| format!("{n} — ")).unwrap_or_default();
+                if ui.selectable_label(false, format!("{name}{} (pid {})", g.exe, g.pid)).clicked() {
+                    pick = Some(g.clone());
+                }
             }
-            ui.separator();
-            ui.label("Launch:");
-            let sel = self
-                .launch_pick
-                .and_then(|id| self.installed.iter().find(|g| g.app_id == id))
-                .map(|g| g.name.clone())
-                .unwrap_or_else(|| "choose a Steam game…".into());
-            egui::ComboBox::new("launch", "").selected_text(sel).width(260.0).show_ui(ui, |ui| {
-                for g in &self.installed {
-                    ui.selectable_value(&mut self.launch_pick, Some(g.app_id), &g.name);
+        });
+        if let Some(g) = pick {
+            self.attach(&g);
+        }
+        if self.proc.is_some() {
+            ui.colored_label(crate::theme::GOOD, RichText::new("● Attached").strong());
+        } else {
+            ui.colored_label(Color32::GRAY, "○ Not attached")
+                .on_hover_text("Start your game, then pick it in the Game list (or use Launch).");
+        }
+        if self.proc.is_some() && ui.button("Detach").clicked() {
+            self.detach();
+            self.status = "Detached.".into();
+        }
+    }
+
+    fn agent_toggle(&mut self, ui: &mut egui::Ui) {
+        let was = self.agent_enabled;
+        ui.checkbox(&mut self.agent_enabled, "🤖 Agent access").on_hover_text(
+            "Let an AI agent (via `memtamer --mcp`) use memtamer. Writes still need your approval unless allowed below.",
+        );
+        if was != self.agent_enabled {
+            crate::log!("agent access {}", if self.agent_enabled { "ENABLED" } else { "disabled" });
+        }
+        if self.agent_enabled {
+            ui.checkbox(&mut self.agent_auto_write, "writes without asking");
+        }
+    }
+
+    fn launcher(&mut self, ui: &mut egui::Ui, w: f32) {
+        ui.label("Launch:");
+        let sel = self
+            .launch_pick
+            .and_then(|id| self.installed.iter().find(|g| g.app_id == id))
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| "choose a Steam game…".into());
+        egui::ComboBox::new("launch", "").selected_text(sel).width((w * 0.2).clamp(180.0, 280.0)).show_ui(ui, |ui| {
+            for g in &self.installed {
+                ui.selectable_value(&mut self.launch_pick, Some(g.app_id), &g.name);
+            }
+        });
+        if let Some(id) = self.launch_pick {
+            if ui.button("▶ Launch & attach").clicked() {
+                if let Some(g) = self.running.iter().find(|g| g.app_id == Some(id)).cloned() {
+                    self.attach(&g);
+                } else if let Err(e) = games::launch(id) {
+                    self.status = format!("Could not run steam: {e}");
+                } else {
+                    self.waiting_for = Some((id, Instant::now()));
+                    self.status = "Launching… will attach when the game starts.".into();
+                }
+            }
+        }
+    }
+
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("⚙ View", |ui| {
+            ui.label("Text and button size");
+            ui.horizontal(|ui| {
+                let mut z = self.zoom;
+                if ui.button("A−").on_hover_text("Smaller (Ctrl −)").clicked() {
+                    z -= 0.1;
+                }
+                ui.label(format!("{:.0}%", self.zoom * 100.0));
+                if ui.button("A+").on_hover_text("Bigger (Ctrl +)").clicked() {
+                    z += 0.1;
+                }
+                if ui.button("Reset").on_hover_text("Ctrl 0").clicked() {
+                    z = 1.0;
+                }
+                let z = ((z * 10.0).round() / 10.0).clamp(crate::theme::ZOOM_MIN, crate::theme::ZOOM_MAX);
+                if z != self.zoom {
+                    ui.ctx().set_zoom_factor(z); // picked up and saved next frame
                 }
             });
-            if let Some(id) = self.launch_pick {
-                if ui.button("▶ Launch & attach").clicked() {
-                    if let Some(g) = self.running.iter().find(|g| g.app_id == Some(id)).cloned() {
-                        self.attach(&g);
-                    } else if let Err(e) = games::launch(id) {
-                        self.status = format!("Could not run steam: {e}");
-                    } else {
-                        self.waiting_for = Some((id, Instant::now()));
-                        self.status = "Launching… will attach when the game starts.".into();
+            ui.separator();
+            if ui.checkbox(&mut self.show_tips, "Show tips under the tabs").changed() {
+                self.save_settings();
+            }
+        });
+    }
+
+    /// Shown on the Scanner tab while nothing is attached and the list is empty.
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        crate::theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Getting started");
+            ui.add_space(4.0);
+            let step = |ui: &mut egui::Ui, n: &str, text: &str| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(n).strong().color(crate::theme::TEAL));
+                    ui.label(text);
+                });
+            };
+            step(ui, "1", "Start your game, or pick it under Launch above and press ▶ Launch & attach.");
+            step(ui, "2", "Choose it in the Game list. (memtamer won't attach to games that use anti-cheat.)");
+            step(ui, "3", "Then either open a cheat table someone made, or find a value yourself with the scanner on this tab.");
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(crate::theme::primary("📂 Open a cheat table…")).clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Cheat Engine table", &["CT", "ct"]).pick_file() {
+                        self.load_table(&p);
                     }
                 }
+                ui.weak("Tables (.CT files) come from sites like FearLess Revolution. You can also drag one onto the window.");
+            });
+            if self.running.is_empty() {
+                ui.add_space(4.0);
+                ui.weak("No running games found yet. The Game list updates by itself once one starts.");
             }
         });
     }
 
     fn scanner(&mut self, ui: &mut egui::Ui) {
         let Some(proc) = self.proc.clone() else {
-            ui.label("Attach to a game first.");
             return;
         };
         let scanning = self.scan_job.is_some();
@@ -1006,8 +1123,8 @@ impl App {
     }
 
     fn table_tools(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if ui.button("📂 Open cheat table (.CT)…").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(crate::theme::primary("📂 Open cheat table (.CT)…")).clicked() {
                 if let Some(p) = rfd::FileDialog::new().add_filter("Cheat Engine table", &["CT", "ct"]).pick_file() {
                     self.load_table(&p);
                 }
@@ -1026,8 +1143,8 @@ impl App {
                 self.freeze.lock().unwrap().targets.clear();
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Add address:");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Add address:").on_hover_text("For addresses copied from Cheat Engine or a guide. Most people never need this.");
             ui.add(
                 egui::TextEdit::singleline(&mut self.manual_addr)
                     .desired_width(260.0)
@@ -1431,6 +1548,18 @@ impl App {
             ui.weak(format!("{hidden} entries hidden"));
         }
 
+        if self.entries.is_empty() {
+            crate::theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("The list is empty").strong());
+                ui.weak(
+                    "Open a cheat table, or add values from the Scanner, Unreal or Python tabs. \
+                     Everything you add shows up here, and you can save it as a table to use next time.",
+                );
+            });
+            return;
+        }
+
         egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("entries").striped(true).num_columns(6).min_col_width(20.0).show(ui, |ui| {
                 ui.strong("Freeze");
@@ -1468,7 +1597,7 @@ impl App {
                             rename_cell(ui, &mut e.desc, &mut e.renaming, &indent, false);
                             ui.monospace("<script>");
                             ui.label("Auto Assembler");
-                            ui.label(if e.frozen { RichText::new("active").color(Color32::LIGHT_GREEN) } else { RichText::new("off").weak() });
+                            ui.label(if e.frozen { RichText::new("active").color(crate::theme::GOOD) } else { RichText::new("off").weak() });
                             ui.label("");
                             ui.end_row();
                             continue;
@@ -1564,7 +1693,7 @@ impl App {
                             r.request_focus();
                         }
                     } else {
-                        let col = if e.frozen { Color32::LIGHT_BLUE } else { ui.visuals().text_color() };
+                        let col = if e.frozen { crate::theme::FROZEN } else { ui.visuals().text_color() };
                         let cell = egui::Button::new(RichText::new(&cur).color(col).monospace())
                             .min_size(egui::vec2(VALUE_W, VALUE_H))
                             .fill(ui.visuals().extreme_bg_color);
@@ -1575,7 +1704,7 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         if let Some(Ok(a)) = &resolved {
-                            if ui.small_button("🧭").on_hover_text("Find pointer paths to this value").clicked() {
+                            if ui.button("🧭").on_hover_text("Find pointer paths to this value").clicked() {
                                 ptr_req = Some((*a, ty, e.desc.clone()));
                             }
                         }
@@ -1589,10 +1718,10 @@ impl App {
                         } else {
                             e.hotkeys.iter().map(|h| format!("{} → {}", h.keys(), h.label())).collect::<Vec<_>>().join("\n")
                         };
-                        if ui.small_button(hk_label).on_hover_text(tip).clicked() {
+                        if ui.button(hk_label).on_hover_text(tip).clicked() {
                             hk_open = Some(e.id);
                         }
-                        if ui.small_button("✖").on_hover_text("Remove").clicked() {
+                        if ui.button("✖").on_hover_text("Remove").clicked() {
                             remove = Some(e.id);
                         }
                     });
@@ -1636,6 +1765,24 @@ impl App {
             self.ptr_desc = desc;
             self.tab = Tab::Pointers;
         }
+    }
+}
+
+const TABS: [(Tab, &str); 5] = [
+    (Tab::Scanner, "🔍 Scanner"),
+    (Tab::Table, "📋 Cheat table"),
+    (Tab::Pointers, "🧭 Pointers"),
+    (Tab::Unreal, "🧩 Unreal"),
+    (Tab::Python, "🐍 Python"),
+];
+
+fn tab_tip(t: Tab) -> &'static str {
+    match t {
+        Tab::Scanner => "Find a value by searching for it: scan for the number you see in-game, change it in the game, then scan again until only a few results are left.",
+        Tab::Table => "Your saved values and scripts. Click a value to change it, tick Freeze to keep it fixed. Open a .CT cheat table or save your own.",
+        Tab::Pointers => "Values move around every time the game starts. A pointer scan finds a path to a value that still works after a restart.",
+        Tab::Unreal => "For Unreal Engine games: browse the game's own objects by name (player, inventory, stats) instead of scanning for numbers.",
+        Tab::Python => "For games with built-in Python: browse the game's Python objects by name and add the values you want to the table.",
     }
 }
 
@@ -1748,6 +1895,14 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
+        let z = ctx.zoom_factor();
+        if (z - self.zoom).abs() > 0.001 {
+            self.zoom = z.clamp(crate::theme::ZOOM_MIN, crate::theme::ZOOM_MAX);
+            if self.zoom != z {
+                ctx.set_zoom_factor(self.zoom);
+            }
+            self.save_settings();
+        }
 
         self.approval_window(&ctx);
         self.hotkey_window(&ctx);
@@ -1803,28 +1958,55 @@ impl eframe::App for App {
             }
             ui.add_space(4.0);
             ui.add_enabled_ui(!locked, |ui| self.top_bar(ui));
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Scanner, "🔍 Scanner");
-                ui.selectable_value(&mut self.tab, Tab::Table, "📋 Cheat table / address list");
-                ui.selectable_value(&mut self.tab, Tab::Pointers, "🧭 Pointers");
-                ui.selectable_value(&mut self.tab, Tab::Unreal, "🧩 Unreal");
-                ui.selectable_value(&mut self.tab, Tab::Python, "🐍 Python");
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (t, label) in TABS {
+                    let on = self.tab == t;
+                    let text = if on { RichText::new(label).strong().color(Color32::WHITE) } else { RichText::new(label) };
+                    if ui.add(egui::Button::selectable(on, text).min_size(egui::vec2(0.0, 34.0))).on_hover_text(tab_tip(t)).clicked() {
+                        self.tab = t;
+                    }
+                }
             });
-            ui.add_space(2.0);
+            if self.show_tips {
+                ui.add_space(4.0);
+                crate::theme::card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(crate::theme::TEAL, "ℹ");
+                        ui.label(tab_tip(self.tab));
+                    });
+                });
+            }
+            ui.add_space(6.0);
         });
         egui::Panel::bottom("status").show(ui, |ui| {
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(&self.status);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let n = self.freeze.lock().unwrap().targets.len();
                     if n > 0 {
-                        ui.colored_label(Color32::LIGHT_BLUE, format!("❄ {n} frozen"));
+                        ui.colored_label(crate::theme::FROZEN, format!("❄ {n} frozen"));
                     }
                 });
             });
         });
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            Tab::Scanner if self.proc.is_none() => {
+                if self.entries.is_empty() {
+                    self.welcome(ui);
+                } else {
+                    crate::theme::card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label("Not attached. Pick your game in the Game list above to scan or change values.");
+                    });
+                }
+                ui.add_space(8.0);
+                ui.heading("Address list");
+                self.address_list(ui);
+            }
             Tab::Scanner => {
                 self.scanner(ui);
                 ui.separator();
@@ -2286,7 +2468,10 @@ impl App {
     fn save_settings(&self) {
         let p = settings_path();
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(&p, format!("hotkey_sound={}\nhotkey_notify={}\nhide_unresolved={}\n", self.hk_sound, self.hk_notify, self.hide_unresolved));
+        let _ = std::fs::write(&p, format!(
+                "hotkey_sound={}\nhotkey_notify={}\nhide_unresolved={}\nui_zoom={:.2}\nshow_tips={}\n",
+                self.hk_sound, self.hk_notify, self.hide_unresolved, self.zoom, self.show_tips
+            ));
     }
 
     fn feedback(&self, cue: crate::sound::Cue, title: &str, body: String) {
