@@ -21,6 +21,8 @@ mod sound;
 mod theme;
 mod ue;
 mod ue_view;
+mod unity;
+mod unity_view;
 mod value;
 #[cfg(test)]
 mod tests;
@@ -68,6 +70,37 @@ fn main() -> eframe::Result {
             (Ok(entries), Ok(img)) => println!("{}", aa::offline::run(&entries, img, std::path::Path::new(module))),
             (Err(e), _) => eprintln!("{table}: {e}"),
             (_, Err(e)) => eprintln!("{module}: {e}"),
+        }
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--unity") {
+        // Dev: query the Unity IL2CPP reader of a live game.
+        // usage: --unity <pid> roots | classes <q> | list <path> | search <path> <q> | find <class> | entry <path>
+        guard::refresh();
+        let pid: i32 = args.get(2).and_then(|p| p.parse().ok()).expect("pid");
+        let proc = mem::Process::open(pid).expect("open process");
+        let t = std::time::Instant::now();
+        let u = match unity::Il2cpp::attach(proc) {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("attach: {e}");
+                return Ok(());
+            }
+        };
+        eprintln!("attached in {:?}: layout {:?}", t.elapsed(), u.layout);
+        let a = |i: usize| args.get(i).cloned().unwrap_or_default();
+        let out = match a(3).as_str() {
+            "roots" => Ok(u.roots_text()),
+            "classes" => Ok(u.classes_text(&a(4), 60)),
+            "list" => u.list(&a(4), &a(5), 200),
+            "search" => u.search(&a(4), &a(5), 4, 100),
+            "find" => u.find_text(&a(4), &a(5), 20),
+            "entry" => u.table_entry(&a(4)).map(|(t, b, o)| format!("{} {b} {}", t.label(), o.join(","))),
+            c => Err(format!("unknown command {c}")),
+        };
+        match out {
+            Ok(t) => println!("{t}"),
+            Err(e) => eprintln!("error: {e}"),
         }
         return Ok(());
     }

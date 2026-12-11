@@ -19,7 +19,7 @@ struct FreezeTarget {
     address: String,
     offsets: Vec<String>,
     bytes: Vec<u8>,
-    /// Name-based path (Unreal, or Python with a "py:" prefix), resolved fresh each tick.
+    /// Name-based path (Unreal, Python with a "py:" prefix, Unity with "unity:"), resolved fresh each tick.
     ue: Option<(NameCtx, String)>,
 }
 
@@ -28,15 +28,29 @@ struct FreezeTarget {
 pub struct NameCtx {
     pub ue: Option<crate::ue_view::UeCtx>,
     pub py: Option<crate::py::PyCtx>,
+    pub unity: Option<crate::unity::UnityCtx>,
 }
 
 fn py_path(p: &str) -> Option<&str> {
     p.strip_prefix("py:")
 }
 
+fn unity_path(p: &str) -> Option<&str> {
+    p.strip_prefix("unity:")
+}
+
+/// Unreal paths are the name paths without a reader prefix.
+fn is_ue_path(p: &str) -> bool {
+    py_path(p).is_none() && unity_path(p).is_none()
+}
+
 /// Resolve an entry: name-based path if it has one, else CE address+offsets.
 fn resolve_any(proc: &Process, ctx: Option<&NameCtx>, ue_path: Option<&String>, address: &str, offsets: &[String]) -> Result<u64, String> {
     match ue_path {
+        Some(path) if unity_path(path).is_some() => {
+            let u = ctx.and_then(|c| c.unity.as_ref()).ok_or("Unity data not loaded yet")?;
+            crate::unity::without_scan(|| u.0.leaf(unity_path(path).unwrap())).map(|(_, a)| a)
+        }
         Some(path) => match py_path(path) {
             Some(pp) => {
                 let py = ctx.and_then(|c| c.py.as_ref()).ok_or("Python data not loaded yet")?;
@@ -248,6 +262,7 @@ enum Tab {
     Pointers,
     Unreal,
     Python,
+    Unity,
 }
 
 type PtrJobResult = Result<(Vec<PtrPath>, usize, usize), String>;
@@ -326,6 +341,8 @@ pub struct App {
     ue_view: crate::ue_view::UeView,
     py_state: crate::py::PyState,
     py_view: crate::py_view::PyView,
+    unity_state: crate::unity::UnityState,
+    unity_view: crate::unity_view::UnityView,
 
     // AI agent access (MCP)
     agent_rx: Option<std::sync::mpsc::Receiver<crate::agent::Request>>,
@@ -444,6 +461,8 @@ impl App {
             ue_view: Default::default(),
             py_state: Default::default(),
             py_view: Default::default(),
+            unity_state: Default::default(),
+            unity_view: Default::default(),
             agent_rx: None,
             agent_wake: Arc::new(Mutex::new(None)),
             agent_enabled: false,
@@ -1187,10 +1206,20 @@ impl App {
         if let Some(ctx) = self.ue_ctx_if_needed() {
             for e in &mut self.entries {
                 if let (Some(p), EntryKind::Value { address, offsets, .. }, Some(ue)) = (&e.ue_path, &mut e.kind, &ctx.ue) {
-                    if py_path(p).is_some() {
+                    if !is_ue_path(p) {
                         continue;
                     }
                     if let Ok((_, a, o)) = ue.table_entry(p) {
+                        *address = a;
+                        *offsets = o;
+                    }
+                }
+            }
+        }
+        if let Some(u) = self.ue_ctx_if_needed().and_then(|c| c.unity) {
+            for e in &mut self.entries {
+                if let (Some(p), EntryKind::Value { address, offsets, .. }) = (e.ue_path.as_deref().and_then(unity_path), &mut e.kind) {
+                    if let Ok((_, a, o)) = u.0.table_entry(p) {
                         *address = a;
                         *offsets = o;
                     }
@@ -1466,15 +1495,22 @@ impl App {
     /// Unreal context, but only loaded when some entry actually needs it.
     fn ue_ctx_if_needed(&mut self) -> Option<NameCtx> {
         let need_py = self.entries.iter().any(|e| e.ue_path.as_deref().is_some_and(|p| py_path(p).is_some()));
-        let need_ue = self.entries.iter().any(|e| e.ue_path.as_deref().is_some_and(|p| py_path(p).is_none()));
-        if !need_py && !need_ue {
+        let need_ue = self.entries.iter().any(|e| e.ue_path.as_deref().is_some_and(is_ue_path));
+        let need_unity = self.entries.iter().any(|e| e.ue_path.as_deref().is_some_and(|p| unity_path(p).is_some()));
+        if !need_py && !need_ue && !need_unity {
             return None;
         }
         let p = self.proc.clone()?;
         Some(NameCtx {
             ue: if need_ue { self.ue_view.engine(&p).ok() } else { None },
             py: if need_py { self.py_state.engine(&p).ok() } else { None },
+            unity: if need_unity { self.unity_state.engine(&p).ok() } else { None },
         })
+    }
+
+    fn unity_engine(&mut self) -> Result<crate::unity::UnityCtx, String> {
+        let proc = self.proc.clone().ok_or("Not attached to a game. Use list_games + attach first.")?;
+        self.unity_state.engine(&proc)
     }
 
     fn py_engine(&mut self) -> Result<crate::py::PyCtx, String> {
@@ -1665,7 +1701,7 @@ impl App {
                                     e.desc, ty.label(), cur, buf,
                                     match &res { Ok(()) => "write OK".to_string(), Err(err) => format!("WRITE FAILED: {err}") }
                                 );
-                                if res.is_ok() && up.as_deref().and_then(py_path).is_none() {
+                                if res.is_ok() && up.as_deref().and_then(py_path).is_none() && up.as_deref().and_then(unity_path).is_none() {
                                     verify_write(p.clone(), *a, ty, e.desc.clone());
                                     status = Some(format!("Wrote {buf} to {a:X} — see log for read-back"));
                                 }
@@ -1772,12 +1808,13 @@ impl App {
 }
 
 /// Tabs: id, label, icon (64x64 white RGBA from assets/make_tab_icons.py).
-const TABS: [(Tab, &str, &[u8]); 5] = [
+const TABS: [(Tab, &str, &[u8]); 6] = [
     (Tab::Scanner, "Scanner", include_bytes!("../assets/tabs/scanner.rgba")),
     (Tab::Table, "Cheat table", include_bytes!("../assets/tabs/table.rgba")),
     (Tab::Pointers, "Pointers", include_bytes!("../assets/tabs/pointers.rgba")),
     (Tab::Unreal, "Unreal", include_bytes!("../assets/tabs/unreal.rgba")),
     (Tab::Python, "Python", include_bytes!("../assets/tabs/python.rgba")),
+    (Tab::Unity, "Unity", include_bytes!("../assets/tabs/unity.rgba")),
 ];
 
 fn tab_tip(t: Tab) -> &'static str {
@@ -1787,6 +1824,7 @@ fn tab_tip(t: Tab) -> &'static str {
         Tab::Pointers => "Values move around every time the game starts. A pointer scan finds a path to a value that still works after a restart.",
         Tab::Unreal => "For Unreal Engine games: browse the game's own objects by name (player, inventory, stats) instead of scanning for numbers.",
         Tab::Python => "For games with built-in Python: browse the game's Python objects by name and add the values you want to the table.",
+        Tab::Unity => "For Unity games (IL2CPP builds): browse the game's classes and objects by name, so values keep working when the game recreates them.",
     }
 }
 
@@ -2059,6 +2097,16 @@ impl eframe::App for App {
                     self.entries.last_mut().unwrap().ue_path = Some(format!("py:{}", r.path));
                 }
             }
+            Tab::Unity => {
+                let proc = self.proc.clone();
+                self.unity_view.ui(ui, proc.as_ref(), &mut self.unity_state);
+                for r in std::mem::take(&mut self.unity_view.adds) {
+                    self.status = format!("Added '{}' to the address list (follows {}).", r.desc, r.path);
+                    crate::log!("Unity add '{}' {}", r.desc, r.path);
+                    self.add_entry(r.desc, 0, EntryKind::Value { ty: r.ty, address: format!("{:X}", r.addr), offsets: vec![] });
+                    self.entries.last_mut().unwrap().ue_path = Some(format!("unity:{}", r.path));
+                }
+            }
         });
     }
 }
@@ -2179,8 +2227,15 @@ impl App {
                         Err(_) => "none".into(),
                     },
                 };
+                let unity = match self.proc.clone() {
+                    None => "n/a".to_string(),
+                    Some(p) => match self.unity_state.engine(&p) {
+                        Ok(u) => format!("IL2CPP, {} classes (use unity_roots)", u.0.classes().len()),
+                        Err(_) => "none".into(),
+                    },
+                };
                 Ok(format!(
-                    "Attached: {}\nAnti-cheat guard: {}\nAgent writes: {}\nUnreal reader: {ue}\nPython reader: {py}\nAgent scan: {}\nTable entries: {}",
+                    "Attached: {}\nAnti-cheat guard: {}\nAgent writes: {}\nUnreal reader: {ue}\nPython reader: {py}\nUnity reader: {unity}\nAgent scan: {}\nTable entries: {}",
                     if self.proc_label.is_empty() { "no".into() } else { self.proc_label.clone() },
                     if crate::guard::locked() { format!("LOCKDOWN ({})", crate::guard::reason()) } else { "clear".into() },
                     if self.agent_auto_write { "allowed without asking" } else { "each write needs the user's approval" },
@@ -2233,6 +2288,35 @@ impl App {
                     }
                     self.status = format!("Agent added '{desc}' to the table.");
                     Ok(format!("Added '{desc}' ({}) = {address} offsets {}", ty.label(), offsets.join(",")))
+                }
+                Err(e) => Err(e),
+            },
+            "unity_roots" => self.unity_engine().map(|u| u.0.roots_text()),
+            "unity_classes" => self.unity_engine().map(|u| u.0.classes_text(&s("query"), n("limit", 60) as usize)),
+            "unity_list" => self.unity_engine().and_then(|u| u.0.list(&s("path"), &s("filter"), n("limit", 150) as usize)),
+            "unity_read" => self.unity_engine().and_then(|u| u.0.resolve(&s("path")).map(|r| format!("{} = {}", r.path, u.0.short(r.node)))),
+            "unity_search" => self.unity_engine().and_then(|u| u.0.search(&s("path"), &s("query"), n("depth", 4).clamp(1, 6) as usize, 200)),
+            "unity_find" => self.unity_engine().and_then(|u| u.0.find_text(&s("class"), &s("where"), n("limit", 30) as usize)),
+            "unity_write" => match self.unity_engine().and_then(|u| u.0.leaf(&s("path")).map(|l| (u, l))) {
+                Ok((u, (ty, addr))) => match ty.encode(&s("value")) {
+                    Some(bytes) => {
+                        let cur = u.0.resolve(&s("path")).map(|r| u.0.short(r.node)).unwrap_or_default();
+                        let desc = format!("{} : {cur} → {} ({})", s("path").trim(), s("value"), ty.label());
+                        return self.request_write(WriteTarget::Raw { addr, bytes }, desc, reply);
+                    }
+                    None => Err(format!("'{}' is not a valid {}", s("value"), ty.label())),
+                },
+                Err(e) => Err(e),
+            },
+            "unity_add_to_table" => match self.unity_engine().and_then(|u| u.0.leaf(&s("path")).map(|l| (u, l))) {
+                Ok((u, (ty, addr))) => {
+                    let desc = s("description");
+                    let path = s("path").trim().to_string();
+                    let (address, offsets) = u.0.table_entry(&path).map(|(_, a, o)| (a, o)).unwrap_or((format!("{addr:X}"), vec![]));
+                    self.add_entry(desc.clone(), 0, EntryKind::Value { ty, address: address.clone(), offsets: offsets.clone() });
+                    self.entries.last_mut().unwrap().ue_path = Some(format!("unity:{path}"));
+                    self.status = format!("Agent added '{desc}' to the table.");
+                    Ok(format!("Added '{desc}' ({}) following {path} (Cheat Engine fallback: {address} {})", ty.label(), offsets.join(",")))
                 }
                 Err(e) => Err(e),
             },

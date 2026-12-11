@@ -5,7 +5,7 @@
 # memtamer
 
 **A native game trainer for Linux and Windows.**<br>
-Scan for values, load Cheat Engine tables, and browse Unreal and Python games by name,<br>
+Scan for values, load Cheat Engine tables, and browse Unreal, Unity and Python games by name,<br>
 all in one small app with no wrapper, no launcher and no runtime to install.
 
 ![Linux](https://img.shields.io/badge/Linux-Proton%20%2F%20Wine-18b2aa?style=flat-square&logo=linux&logoColor=white)
@@ -75,6 +75,18 @@ check. Windows users: see [Installing on Windows](#installing-on-windows) about 
   `Inventory.ItemStacks[Name=Wood].Size` keeps working after a restart and finds the item
   wherever it sits. Paths can start from any object of a class (`<BP_StorageBox_C|…>`) and
   can list fallbacks with `||`.
+
+### <img src="docs/icons/unity.png" width="22" valign="middle"> Unity browser (IL2CPP)
+
+- For Unity games built with IL2CPP (they ship a `GameAssembly.dll`): reads the class names,
+  fields and static fields straight from the running game. There's no metadata dumping step,
+  so it also works when `global-metadata.dat` is in a format other tools don't know.
+- Browse from a class's static fields (`GameRoot.Instance._data.money`), a live object of a
+  class (`<SaveData>`), arrays, `List<T>` and structs, with search by field name.
+- Table entries follow the path **by name**, so they keep working when the game rebuilds its
+  objects (a new round, a new level, a restart). Saved tables also get a plain
+  `"GameAssembly.dll"+…` pointer chain for Cheat Engine.
+- Mono Unity games (with a `Managed/Assembly-CSharp.dll` instead) aren't supported yet.
 
 ### <img src="docs/icons/python.png" width="22" valign="middle"> Python browser
 
@@ -154,7 +166,7 @@ claude mcp add --scope user memtamer -- /path/to/memtamer --mcp                 
 claude mcp add --scope user memtamer -- C:\Tools\memtamer\memtamer.exe --mcp    # Windows
 ```
 
-The agent can attach, scan, browse Unreal and Python objects, and build tables. Every write
+The agent can attach, scan, browse Unreal, Unity and Python objects, and build tables. Every write
 shows an approval dialog unless you choose "writes without asking".
 
 ## Logs

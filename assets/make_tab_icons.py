@@ -115,7 +115,26 @@ def python():
     return im
 
 
-ICONS = {"scanner": scanner, "table": table, "pointers": pointers, "unreal": unreal, "python": python}
+def unity():
+    # curly braces around a dot: C# classes (IL2CPP), not the Unity logo
+    im, d = canvas()
+    for sgn in (-1, 1):
+        x0 = 256 + sgn * 120   # brace spine
+        xt = 256 + sgn * 70    # tips (curl inwards)
+        xm = 256 + sgn * 190   # middle point (outwards)
+        pts = []
+        for t in range(0, 101):
+            y = 70 + 372 * t / 100
+            # spine bulges toward the middle at y=256, tips curl outwards at the ends
+            k = abs(y - 256) / 186
+            x = x0 + (xm - x0) * max(0, 1 - k * 6) + (xt - x0) * max(0, (k - 0.82) / 0.18) ** 2
+            pts.append((x, y))
+        line(d, pts)
+    dot(d, 256, 256, 40)
+    return im
+
+
+ICONS = {"scanner": scanner, "table": table, "pointers": pointers, "unreal": unreal, "python": python, "unity": unity}
 
 if __name__ == "__main__":
     os.makedirs(out_dir, exist_ok=True)

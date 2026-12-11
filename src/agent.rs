@@ -102,7 +102,7 @@ pub fn tool_list() -> Value {
     let s = |d: &str| json!({"type": "string", "description": d});
     let n = |d: &str| json!({"type": "integer", "description": d});
     json!([
-        tool("status", "memtamer status: attached game, anti-cheat guard, agent permissions, Unreal reader state. Call this first.", json!({}), &[]),
+        tool("status", "memtamer status: attached game, anti-cheat guard, agent permissions, Unreal/Python/Unity reader state. Call this first.", json!({}), &[]),
         tool("list_games", "Running Proton/Wine games that memtamer can attach to.", json!({}), &[]),
         tool("attach", "Attach memtamer to a running game by pid (refused if any anti-cheat is running).", json!({"pid": n("process id from list_games")}), &["pid"]),
         tool("ue_roots", "Unreal Engine games: list the starting points for paths (Player character, Player controller, Game instance, Game state, World).", json!({}), &[]),
@@ -130,6 +130,20 @@ pub fn tool_list() -> Value {
             json!({"path": s("path to a number"), "value": s("new value")}), &["path", "value"]),
         tool("py_add_to_table", "Python: add the number at a path to the user's table. The entry follows the path by name (re-resolved live; freezing re-points the attribute), so prefer '<ClassName>' roots or module globals over '@address' roots, which die with the object.",
             json!({"path": s("path to an int/float"), "description": s("name shown in the table")}), &["path", "description"]),
+        tool("unity_roots", "Unity IL2CPP games (GameAssembly.dll): class count and the game's static references, which are the best path roots (e.g. 'GameRoot.Instance'). Paths start with a class name (its static fields; namespace optional), '<ClassName>' (a live instance found by a heap scan; '<ClassName|field=Value>' to pick one; may pick a stale copy, so prefer static roots) or '@<hex address>'.", json!({}), &[]),
+        tool("unity_classes", "Unity: search class names (all assemblies). Shows the assembly and how many static fields each has.",
+            json!({"query": s("part of a class name, e.g. 'Save', 'Player', 'Inventory'"), "limit": n("max results, default 60")}), &["query"]),
+        tool("unity_list", "Unity: fields of the object/struct/class statics at a path, with types and values. Arrays and List<T> show their elements as [i]. Example: 'GameRoot.Instance._data'. Selectors: [field.path=Value] picks the first element whose field shows Value.",
+            json!({"path": s("path"), "filter": s("optional: only fields whose name contains this"), "limit": n("max lines, default 150")}), &["path"]),
+        tool("unity_search", "Unity: breadth-first search below a path for field NAMES containing the query (e.g. 'money', 'health', 'ammo'). Returns full paths and values.",
+            json!({"path": s("where to start, e.g. 'GameRoot.Instance'"), "query": s("case-insensitive substring"), "depth": n("levels, default 4, max 6")}), &["path", "query"]),
+        tool("unity_find", "Unity: live instances of a class (scans memory, a second or two). Objects the game replaced but hasn't freed yet also show up.",
+            json!({"class": s("class name"), "where": s("optional field.path=Value filter"), "limit": n("max results, default 30")}), &["class"]),
+        tool("unity_read", "Unity: read the value at a path.", json!({"path": s("path")}), &["path"]),
+        tool("unity_write", "Unity: write a number/bool at a path (written in place). Needs user approval.",
+            json!({"path": s("path to a number or bool"), "value": s("new value (bools: 1/0)")}), &["path", "value"]),
+        tool("unity_add_to_table", "Unity: add the number at a path to the user's table. The entry follows the path by name (re-resolved live, so it survives the game recreating objects, rounds, restarts and updates); a Cheat Engine pointer chain is stored as a fallback.",
+            json!({"path": s("path to a number"), "description": s("name shown in the table")}), &["path", "description"]),
         tool("scan_first", "Value scanner (any game): start a new scan. type: Byte|2 Bytes|4 Bytes|8 Bytes|Float|Double. compare: exact|bigger|smaller|unknown.",
             json!({"type": s("value type"), "compare": s("exact|bigger|smaller|unknown"), "value": s("number (not needed for unknown)")}), &["type", "compare"]),
         tool("scan_next", "Value scanner: narrow the current scan. compare: exact|bigger|smaller|increased|decreased|changed|unchanged.",
@@ -179,7 +193,7 @@ pub fn run_bridge() {
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "memtamer", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "memtamer is the user's game trainer. Only use it on single-player/co-op games without anti-cheat (memtamer enforces this). Start with `status`. For Unreal Engine games prefer ue_roots/ue_search/ue_list over raw scanning; for games with embedded Python (status shows a Python reader) use py_roots/py_find/py_list/py_search. Writes need the user's approval in the memtamer window, so tell the user when you request one."
+                "instructions": "memtamer is the user's game trainer. Only use it on single-player/co-op games without anti-cheat (memtamer enforces this). Start with `status`. For Unreal Engine games prefer ue_roots/ue_search/ue_list over raw scanning; for games with embedded Python (status shows a Python reader) use py_roots/py_find/py_list/py_search. For Unity IL2CPP games (status shows a Unity reader) use unity_roots/unity_classes/unity_search/unity_list and unity_add_to_table. Writes need the user's approval in the memtamer window, so tell the user when you request one."
             })),
             "ping" => Some(json!({})),
             "tools/list" => Some(json!({"tools": tool_list()})),
