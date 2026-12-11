@@ -75,7 +75,7 @@ fn main() -> eframe::Result {
     }
     if args.get(1).map(String::as_str) == Some("--unity") {
         // Dev: query the Unity IL2CPP reader of a live game.
-        // usage: --unity <pid> roots | classes <q> | list <path> | search <path> <q> | find <class> | entry <path>
+        // usage: --unity <pid> roots | classes <q> | list <path> | search <path> <q> | find <class> | entry <path> | leaf <path>
         guard::refresh();
         let pid: i32 = args.get(2).and_then(|p| p.parse().ok()).expect("pid");
         let proc = mem::Process::open(pid).expect("open process");
@@ -96,6 +96,7 @@ fn main() -> eframe::Result {
             "search" => u.search(&a(4), &a(5), 4, 100),
             "find" => u.find_text(&a(4), &a(5), 20),
             "entry" => u.table_entry(&a(4)).map(|(t, b, o)| format!("{} {b} {}", t.label(), o.join(","))),
+            "leaf" => u.leaf(&a(4)).map(|(t, addr)| format!("{} {addr:X}", t.label())),
             c => Err(format!("unknown command {c}")),
         };
         match out {
