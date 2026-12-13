@@ -4,8 +4,8 @@
 1 ICON "memtamer.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -15,8 +15,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "memtamer game trainer"
       VALUE "ProductName", "memtamer"
-      VALUE "FileVersion", "0.2.0"
-      VALUE "ProductVersion", "0.2.0"
+      VALUE "FileVersion", "0.3.0"
+      VALUE "ProductVersion", "0.3.0"
       VALUE "OriginalFilename", "memtamer.exe"
       VALUE "LegalCopyright", "Copyright (c) 2026 NexusKiwi. MIT License."
     END

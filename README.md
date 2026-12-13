@@ -11,7 +11,7 @@ all in one small app with no wrapper, no launcher and no runtime to install.
 ![Linux](https://img.shields.io/badge/Linux-Proton%20%2F%20Wine-18b2aa?style=flat-square&logo=linux&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-4c3cc8?style=flat-square&logo=windows&logoColor=white)
 ![Rust](https://img.shields.io/badge/written%20in-Rust-555?style=flat-square&logo=rust&logoColor=white)
-![Version](https://img.shields.io/badge/version-0.2.0-555?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.3.0-555?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-555?style=flat-square)
 
 <img src="docs/screenshots/getting-started.png" width="820" alt="memtamer's main window">
