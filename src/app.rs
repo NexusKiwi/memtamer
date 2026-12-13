@@ -1824,7 +1824,7 @@ fn tab_tip(t: Tab) -> &'static str {
         Tab::Pointers => "Values move around every time the game starts. A pointer scan finds a path to a value that still works after a restart.",
         Tab::Unreal => "For Unreal Engine games: browse the game's own objects by name (player, inventory, stats) instead of scanning for numbers.",
         Tab::Python => "For games with built-in Python: browse the game's Python objects by name and add the values you want to the table.",
-        Tab::Unity => "For Unity games (IL2CPP builds): browse the game's classes and objects by name, so values keep working when the game recreates them.",
+        Tab::Unity => "For Unity games: browse the game's classes and objects by name, so values keep working when the game recreates them.",
     }
 }
 
@@ -2230,7 +2230,7 @@ impl App {
                 let unity = match self.proc.clone() {
                     None => "n/a".to_string(),
                     Some(p) => match self.unity_state.engine(&p) {
-                        Ok(u) => format!("IL2CPP, {} classes (use unity_roots)", u.0.classes().len()),
+                        Ok(u) => format!("{}, {} classes (use unity_roots)", u.0.backend(), u.0.classes().len()),
                         Err(_) => "none".into(),
                     },
                 };

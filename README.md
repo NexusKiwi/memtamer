@@ -76,7 +76,7 @@ check. Windows users: see [Installing on Windows](#installing-on-windows) about 
   wherever it sits. Paths can start from any object of a class (`<BP_StorageBox_C|…>`) and
   can list fallbacks with `||`.
 
-### <img src="docs/icons/unity.png" width="22" valign="middle"> Unity browser (IL2CPP)
+### <img src="docs/icons/unity.png" width="22" valign="middle"> Unity browser (IL2CPP and Mono)
 
 - For Unity games built with IL2CPP (they ship a `GameAssembly.dll`): reads the class names,
   fields and static fields straight from the running game. There's no metadata dumping step,
@@ -86,7 +86,8 @@ check. Windows users: see [Installing on Windows](#installing-on-windows) about 
 - Table entries follow the path **by name**, so they keep working when the game rebuilds its
   objects (a new round, a new level, a restart). Saved tables also get a plain
   `"GameAssembly.dll"+…` pointer chain for Cheat Engine.
-- Mono Unity games (with a `Managed/Assembly-CSharp.dll` instead) aren't supported yet.
+- Works on Mono builds too (they ship a `Managed/Assembly-CSharp.dll`), 64-bit only. Mono loads
+  classes as the game first uses them, so the class list grows while you play.
 
 ### <img src="docs/icons/python.png" width="22" valign="middle"> Python browser
 

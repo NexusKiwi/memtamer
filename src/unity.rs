@@ -1,4 +1,4 @@
-//! Unity (IL2CPP) reader.
+//! Unity reader (IL2CPP, and Mono through `mono.rs`).
 //!
 //! IL2CPP games compile their C# to native code in `GameAssembly.dll`, but the
 //! runtime still keeps full reflection data in memory: every class has a name,
@@ -11,6 +11,8 @@
 //! data section keeps (one per class the code uses). The class layout is
 //! detected at attach time: name/namespace sit at fixed offsets in every
 //! version, the field-array and static-field offsets move between versions.
+//! Mono games differ in how classes are found, how an object names its class
+//! and where statics live; the rest (types, arrays, strings, paths) is shared.
 //!
 //! Paths start with a class (its static fields: `GameRoot.Instance._data.money`,
 //! namespace optional), `<ClassName>` (a live instance found by a heap scan,
@@ -20,20 +22,14 @@
 //! `[field.path=Value]` to pick the first element whose field shows Value.
 
 use crate::mem::Process;
+use crate::mono::Mono;
 use crate::value::ValueType;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// Il2CppClass offsets that have been stable since IL2CPP's early versions.
-const K_IMAGE: u64 = 0x00;
-const K_NAME: u64 = 0x10;
-const K_NS: u64 = 0x18;
-const K_BYVAL: u64 = 0x20;
-const K_ELEMENT: u64 = 0x40;
-// FieldInfo: name, type, parent, offset (i32).
+// Field records (name and type first, in either order): parent, offset (i32).
 const FI_SIZE: u64 = 0x20;
-const FI_TYPE: u64 = 0x08;
 const FI_PARENT: u64 = 0x10;
 const FI_OFFSET: u64 = 0x18;
 // Il2CppType: data, then attrs:16 | kind:8 | flags.
@@ -73,7 +69,7 @@ const T_OBJECT: u8 = 0x1c;
 const T_SZARRAY: u8 = 0x1d;
 const T_MVAR: u8 = 0x1e;
 
-fn valid_ptr(v: u64) -> bool {
+pub fn valid_ptr(v: u64) -> bool {
     v > 0x10000 && v < (1 << 47) && v % 8 == 0
 }
 
@@ -130,9 +126,35 @@ pub fn pretty(name: &str) -> &str {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
+    pub name: u64,
+    pub ns: u64,
+    pub image: u64,
+    /// Element class of arrays.
+    pub element: u64,
+    /// The class's own type record.
+    pub byval: u64,
+    pub fi_name: u64,
+    pub fi_type: u64,
     pub fields: u64,
     pub statics: u64,
     pub parent: Option<u64>,
+}
+
+impl Layout {
+    // Il2CppClass offsets that have been stable since IL2CPP's early versions;
+    // the last three are detected.
+    const IL2CPP: Layout = Layout {
+        image: 0x00,
+        name: 0x10,
+        ns: 0x18,
+        byval: 0x20,
+        element: 0x40,
+        fi_name: 0x00,
+        fi_type: 0x08,
+        fields: 0x80,
+        statics: 0xB8,
+        parent: Some(0x58),
+    };
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +182,8 @@ pub struct Class {
     pub name: String,
     /// Address in GameAssembly.dll that points at this class (restart-proof root).
     pub slot: Option<u64>,
+    /// Mono: chain offsets from the runtime DLL to this class.
+    pub route: Vec<u64>,
     pub image: String,
 }
 
@@ -234,8 +258,10 @@ pub fn without_scan<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
-pub struct Il2cpp {
+pub struct Unity {
     pub proc: Process,
+    mono: Option<Mono>,
+    /// GameAssembly.dll (or Mono's DLL) in memory.
     pub ga_base: u64,
     pub ga_end: u64,
     pub layout: Layout,
@@ -249,7 +275,7 @@ pub struct Il2cpp {
     inst: Mutex<HashMap<String, (u64, Instant)>>,
 }
 
-impl Il2cpp {
+impl Unity {
     // ------------------------------------------------------------ raw reads
     pub fn q(&self, a: u64) -> Option<u64> {
         let mut b = [0u8; 8];
@@ -279,8 +305,8 @@ impl Il2cpp {
     }
 
     // ------------------------------------------------------------ discovery
-    pub fn attach(proc: Process) -> Result<Il2cpp, String> {
-        let ga_base = proc.module_base("GameAssembly.dll").ok_or("No GameAssembly.dll: not a Unity IL2CPP game")?;
+    pub fn attach(proc: Process) -> Result<Unity, String> {
+        let Some(ga_base) = proc.module_base("GameAssembly.dll") else { return Self::attach_mono(proc) };
         let rd32 = |a: u64| -> Option<u32> {
             let mut b = [0u8; 4];
             proc.read(a, &mut b).ok()?;
@@ -289,11 +315,12 @@ impl Il2cpp {
         let pe = ga_base + rd32(ga_base + 0x3c).ok_or("can't read GameAssembly.dll header")? as u64;
         let size = rd32(pe + 0x50).ok_or("can't read GameAssembly.dll header")? as u64;
         let ga_end = ga_base + size;
-        let mut me = Il2cpp {
+        let mut me = Unity {
             proc,
+            mono: None,
             ga_base,
             ga_end,
-            layout: Layout { fields: 0x80, statics: 0xB8, parent: Some(0x58) },
+            layout: Layout::IL2CPP,
             classes: Vec::new(),
             by_name: HashMap::new(),
             by_addr: Mutex::new(HashMap::new()),
@@ -305,8 +332,8 @@ impl Il2cpp {
         me.detect_layout()?;
         // byval_arg data → class (struct/enum field types point at it).
         for c in &me.classes {
-            if let Some(d) = me.q(c.addr + K_BYVAL) {
-                let kind = me.u32(c.addr + K_BYVAL + T_BITS).map(|b| (b >> 16) as u8);
+            if let Some(d) = me.q(c.addr + me.layout.byval) {
+                let kind = me.u32(c.addr + me.layout.byval + T_BITS).map(|b| (b >> 16) as u8);
                 if d != 0 && matches!(kind, Some(T_VALUETYPE | T_CLASS | T_GENERICINST)) {
                     me.type_class.entry(d).or_insert(c.addr);
                 }
@@ -320,6 +347,36 @@ impl Il2cpp {
             me.layout.parent
         );
         Ok(me)
+    }
+
+    fn attach_mono(proc: Process) -> Result<Unity, String> {
+        let (mono, layout, classes) = Mono::attach(&proc)?;
+        crate::log!("Unity Mono: {} classes, layout {layout:x?}", classes.len());
+        let mut me = Unity {
+            proc,
+            ga_base: mono.base,
+            ga_end: mono.end,
+            mono: Some(mono),
+            layout,
+            classes,
+            by_name: HashMap::new(),
+            by_addr: Mutex::new(HashMap::new()),
+            type_class: HashMap::new(),
+            fields: Mutex::new(HashMap::new()),
+            inst: Mutex::new(HashMap::new()),
+        };
+        me.reindex();
+        Ok(me)
+    }
+
+    /// "IL2CPP" or "Mono".
+    pub fn backend(&self) -> &'static str {
+        if self.mono.is_some() { "Mono" } else { "IL2CPP" }
+    }
+
+    /// Mono loads classes on first use: has the game loaded more since attach?
+    fn outdated(&self) -> bool {
+        self.mono.as_ref().is_some_and(|m| m.count_loaded(&self.proc) > m.loaded)
     }
 
     /// Every class pointer in GameAssembly.dll's writable sections.
@@ -355,12 +412,12 @@ impl Il2cpp {
             if ![0x40, 0x48, 0x78].iter().any(|&o| at(o) == k) || !valid_ptr(at(0)) {
                 continue;
             }
-            let Some(name) = self.ident(at(K_NAME as usize)) else { continue };
-            let ns_ptr = at(K_NS as usize);
+            let Some(name) = self.ident(at(self.layout.name as usize)) else { continue };
+            let ns_ptr = at(self.layout.ns as usize);
             let ns = if ns_ptr == 0 { Some(String::new()) } else { self.cstr(ns_ptr) };
             let Some(ns) = ns else { continue };
-            let image = self.q(at(K_IMAGE as usize)).and_then(|p| self.cstr(p)).unwrap_or_default();
-            found.push(Class { addr: k, ns, name, slot: cand.get(&k).copied(), image });
+            let image = self.q(at(self.layout.image as usize)).and_then(|p| self.cstr(p)).unwrap_or_default();
+            found.push(Class { addr: k, ns, name, slot: cand.get(&k).copied(), route: Vec::new(), image });
         }
         if found.len() < 20 {
             return Err(format!("only {} IL2CPP classes found; unsupported Unity version?", found.len()));
@@ -436,8 +493,8 @@ impl Il2cpp {
             if self.q(fi + FI_PARENT) != Some(k) {
                 break;
             }
-            let Some(name) = self.q(fi).and_then(|a| self.ident(a)) else { break };
-            let ty = self.q(fi + FI_TYPE).unwrap_or(0);
+            let Some(name) = self.q(fi + self.layout.fi_name).and_then(|a| self.ident(a)) else { break };
+            let ty = self.q(fi + self.layout.fi_type).unwrap_or(0);
             let bits = self.u32(ty + T_BITS).unwrap_or(0);
             let off = self.u32(fi + FI_OFFSET).unwrap_or(0);
             out.push(Field { name, off, kind: (bits >> 16) as u8, attrs: bits as u16, ty });
@@ -451,6 +508,9 @@ impl Il2cpp {
             return f.clone();
         }
         let f = Arc::new(self.read_fields(k));
+        if f.is_empty() && self.mono.is_some() {
+            return f; // Mono fills the list in later
+        }
         self.fields.lock().unwrap().insert(k, f.clone());
         f
     }
@@ -488,14 +548,21 @@ impl Il2cpp {
             if !valid_ptr(k) {
                 return None;
             }
-            let name = self.ident(self.q(k + K_NAME)?)?;
-            let nsp = self.q(k + K_NS)?;
+            let name = self.ident(self.q(k + self.layout.name)?)?;
+            let nsp = self.q(k + self.layout.ns)?;
             let ns = if nsp == 0 { String::new() } else { self.cstr(nsp)? };
-            if ![0x40u64, 0x48, 0x78].iter().any(|&o| self.q(k + o) == Some(k)) && !name.ends_with("[]") {
-                return None;
-            }
-            let image = self.q(self.q(k + K_IMAGE)?).and_then(|p| self.cstr(p)).unwrap_or_default();
-            Some(Arc::new(Class { addr: k, ns, name, slot: None, image }))
+            let image = if let Some(m) = &self.mono {
+                if !m.is_class(&self.proc, k, &self.layout) {
+                    return None;
+                }
+                m.image_name(self.q(k + self.layout.image)?)
+            } else {
+                if ![0x40u64, 0x48, 0x78].iter().any(|&o| self.q(k + o) == Some(k)) && !name.ends_with("[]") {
+                    return None;
+                }
+                self.q(self.q(k + self.layout.image)?).and_then(|p| self.cstr(p)).unwrap_or_default()
+            };
+            Some(Arc::new(Class { addr: k, ns, name, slot: None, route: Vec::new(), image }))
         })();
         self.by_addr.lock().unwrap().insert(k, c.clone());
         c
@@ -533,11 +600,20 @@ impl Il2cpp {
     /// Class of a field's declared type, when known.
     fn field_class(&self, f: &Field) -> Option<u64> {
         let d = self.q(f.ty)?;
+        if let Some(m) = &self.mono {
+            return match f.kind {
+                T_VALUETYPE | T_CLASS | T_GENERICINST => m.type_class(&self.proc, d, f.kind == T_GENERICINST, &self.layout),
+                _ => None,
+            };
+        }
         self.type_class.get(&d).copied()
     }
 
     /// Size of an inline struct (no object header).
     fn struct_size(&self, k: u64, depth: usize) -> u64 {
+        if let Some(s) = self.mono.as_ref().and_then(|m| m.struct_size(&self.proc, k)) {
+            return s;
+        }
         let mut end = 0;
         let mut align = 1;
         for f in self.instance_fields(k) {
@@ -570,7 +646,10 @@ impl Il2cpp {
         // pointer of the current slot first.
         let (loc, off, deref) = match base {
             Node::Statics(k) => {
-                let sf = self.q(k + self.layout.statics).filter(|p| valid_ptr(*p))?;
+                let sf = match &self.mono {
+                    Some(m) => m.statics(&self.proc, k)?.0,
+                    None => self.q(k + self.layout.statics).filter(|p| valid_ptr(*p))?,
+                };
                 (sf + f.off as u64, f.off as u64, true)
             }
             Node::Obj(o) => (o + f.off as u64, f.off as u64, true),
@@ -600,7 +679,12 @@ impl Il2cpp {
     }
 
     fn klass_of(&self, o: u64) -> Option<u64> {
-        self.q(o).filter(|k| self.class(*k).is_some())
+        let h = self.q(o)?;
+        let k = match &self.mono {
+            Some(m) => m.vtable_class(&self.proc, h)?,
+            None => h,
+        };
+        self.class(k).map(|_| k)
     }
 
     fn is_string(&self, o: u64) -> bool {
@@ -613,8 +697,8 @@ impl Il2cpp {
         if !self.class(k)?.name.ends_with("[]") {
             return None;
         }
-        let ek = self.q(k + K_ELEMENT)?;
-        let kind = self.u32(ek + K_BYVAL + T_BITS).map(|b| (b >> 16) as u8)?;
+        let ek = self.q(k + self.layout.element)?;
+        let kind = self.u32(ek + self.layout.byval + T_BITS).map(|b| (b >> 16) as u8)?;
         let size = match prim_size(kind) {
             Some(s) => s,
             None if self.is_enum(ek) => {
@@ -798,11 +882,12 @@ impl Il2cpp {
         let key = name.trim().to_lowercase();
         match self.by_name.get(&key) {
             Some(v) if !v.is_empty() => {
-                // Prefer the game's own class, then one with live statics.
+                // Prefer a class the code references, or on Mono the game's own assembly.
+                let rank = |c: &Class| c.slot.is_some() || c.image == "Assembly-CSharp";
                 let mut best = &self.classes[v[0]];
                 for &i in v {
                     let c = &self.classes[i];
-                    if c.slot.is_some() && best.slot.is_none() {
+                    if rank(c) > rank(best) {
                         best = c;
                     }
                 }
@@ -826,6 +911,14 @@ impl Il2cpp {
     pub fn instances(&self, k: u64, limit: usize) -> Vec<u64> {
         let Ok(regions) = self.proc.regions() else { return Vec::new() };
         let mut out = Vec::new();
+        // What an object of this class starts with.
+        let heads: Vec<u64> = match &self.mono {
+            Some(m) => m.vtables(&self.proc, k).into_iter().map(|(_, v)| v).collect(),
+            None => vec![k],
+        };
+        if heads.is_empty() {
+            return out; // never instantiated
+        }
         let mut buf = Vec::new();
         for r in regions.iter().filter(|r| r.writable && r.readable && !(r.start >= self.ga_base && r.end <= self.ga_end) && r.len() < 1 << 31) {
             buf.resize(r.len() as usize, 0);
@@ -833,7 +926,7 @@ impl Il2cpp {
                 continue;
             }
             for (i, ch) in buf.chunks_exact(8).enumerate() {
-                if u64::from_le_bytes(ch.try_into().unwrap()) == k {
+                if heads.contains(&u64::from_le_bytes(ch.try_into().unwrap())) {
                     let o = r.start + i as u64 * 8;
                     // Monitor slot: null or a pointer.
                     let mon = buf.get(i * 8 + 8..i * 8 + 16).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(1);
@@ -864,7 +957,7 @@ impl Il2cpp {
                 }
                 T_STRING | T_CLASS | T_SZARRAY | T_OBJECT | T_ARRAY => match self.q(a) {
                     Some(0) => {}
-                    Some(v) if valid_ptr(v) && self.q(v).is_some_and(|c| self.class(c).is_some()) => {}
+                    Some(v) if valid_ptr(v) && self.klass_of(v).is_some() => {}
                     _ => return false,
                 },
                 _ => {}
@@ -879,7 +972,7 @@ impl Il2cpp {
             None => (spec.trim(), None),
         };
         let k = self.find_class(cls)?.addr;
-        let ok = |o: u64| self.q(o) == Some(k) && filter.is_none_or(|f| self.matches(Node::Obj(o), f));
+        let ok = |o: u64| self.klass_of(o) == Some(k) && filter.is_none_or(|f| self.matches(Node::Obj(o), f));
         if let Some((o, _)) = self.inst.lock().unwrap().get(spec).copied() {
             if ok(o) {
                 return Ok(o);
@@ -1012,7 +1105,12 @@ impl Il2cpp {
                 }
             }
             let (c, used) = hit.ok_or_else(|| format!("'{}' doesn't start with a class name (use unity_classes)", parts[0]))?;
-            let chain = c.slot.map(|s| Chain { base: format!("\"GameAssembly.dll\"+{:X}", s - self.ga_base), offsets: vec![self.layout.statics], base_add: 0 });
+            let mono_chain = self.mono.as_ref().and_then(|m| {
+                let mut offsets = c.route.clone();
+                offsets.extend(m.statics(&self.proc, c.addr)?.1);
+                Some(Chain { base: m.chain_base(), offsets, base_add: 0 })
+            });
+            let chain = mono_chain.or(c.slot.map(|s| Chain { base: format!("\"GameAssembly.dll\"+{:X}", s - self.ga_base), offsets: vec![self.layout.statics], base_add: 0 }));
             (Resolved { node: Node::Statics(c.addr), path: c.name.clone(), chain }, &path[used..])
         };
         for seg in split_path(rest)? {
@@ -1046,7 +1144,8 @@ impl Il2cpp {
     // ------------------------------------------------------------ agent text
     pub fn roots_text(&self) -> String {
         let mut lines = vec![format!(
-            "Unity IL2CPP: {} classes ({} from the game). Paths start with a class name (its static fields), '<Class>' (a live instance) or '@address'.",
+            "Unity {}: {} classes ({} from the game). Paths start with a class name (its static fields), '<Class>' (a live instance) or '@address'.",
+            self.backend(),
             self.classes.len(),
             self.game_classes().len()
         )];
@@ -1207,12 +1306,13 @@ pub fn split_path(s: &str) -> Result<Vec<Seg>, String> {
 }
 
 #[derive(Clone)]
-pub struct UnityCtx(pub Arc<Il2cpp>);
+pub struct UnityCtx(pub Arc<Unity>);
 
 #[derive(Default)]
 pub struct UnityState {
     pid: i32,
     loaded: Option<UnityCtx>,
+    checked: Option<Instant>,
     error: Option<(String, Instant)>,
 }
 
@@ -1221,8 +1321,18 @@ impl UnityState {
         if self.pid != proc.pid {
             *self = UnityState { pid: proc.pid, ..Default::default() };
         }
-        if let Some(l) = &self.loaded {
-            return Ok(l.clone());
+        if let Some(l) = self.loaded.clone() {
+            // Pick up classes a Mono game has loaded since; keep the old list if that fails.
+            if self.checked.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                if l.0.outdated() {
+                    if let Ok(u) = Unity::attach(proc.clone()) {
+                        *u.inst.lock().unwrap() = l.0.inst.lock().unwrap().clone();
+                        self.loaded = Some(UnityCtx(Arc::new(u)));
+                    }
+                }
+                self.checked = Some(Instant::now());
+            }
+            return Ok(self.loaded.clone().unwrap_or(l));
         }
         // A game still starting up may not have its classes yet: retry now and then.
         if let Some((e, t)) = &self.error {
@@ -1230,7 +1340,7 @@ impl UnityState {
                 return Err(e.clone());
             }
         }
-        match Il2cpp::attach(proc.clone()) {
+        match Unity::attach(proc.clone()) {
             Ok(u) => {
                 let c = UnityCtx(Arc::new(u));
                 self.loaded = Some(c.clone());

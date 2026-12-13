@@ -11,6 +11,7 @@ mod hotkeys;
 #[macro_use]
 mod log;
 mod mem;
+mod mono;
 mod perms;
 mod platform;
 mod ptrscan;
@@ -74,13 +75,13 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("--unity") {
-        // Dev: query the Unity IL2CPP reader of a live game.
+        // Dev: query the Unity reader of a live game.
         // usage: --unity <pid> roots | classes <q> | list <path> | search <path> <q> | find <class> | entry <path> | leaf <path>
         guard::refresh();
         let pid: i32 = args.get(2).and_then(|p| p.parse().ok()).expect("pid");
         let proc = mem::Process::open(pid).expect("open process");
         let t = std::time::Instant::now();
-        let u = match unity::Il2cpp::attach(proc) {
+        let u = match unity::Unity::attach(proc) {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("attach: {e}");

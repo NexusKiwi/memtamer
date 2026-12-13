@@ -130,7 +130,7 @@ pub fn tool_list() -> Value {
             json!({"path": s("path to a number"), "value": s("new value")}), &["path", "value"]),
         tool("py_add_to_table", "Python: add the number at a path to the user's table. The entry follows the path by name (re-resolved live; freezing re-points the attribute), so prefer '<ClassName>' roots or module globals over '@address' roots, which die with the object.",
             json!({"path": s("path to an int/float"), "description": s("name shown in the table")}), &["path", "description"]),
-        tool("unity_roots", "Unity IL2CPP games (GameAssembly.dll): class count and the game's static references, which are the best path roots (e.g. 'GameRoot.Instance'). Paths start with a class name (its static fields; namespace optional), '<ClassName>' (a live instance found by a heap scan; '<ClassName|field=Value>' to pick one; may pick a stale copy, so prefer static roots) or '@<hex address>'.", json!({}), &[]),
+        tool("unity_roots", "Unity games (IL2CPP or Mono): class count and the game's static references, which are the best path roots (e.g. 'GameRoot.Instance'). Paths start with a class name (its static fields; namespace optional), '<ClassName>' (a live instance found by a heap scan; '<ClassName|field=Value>' to pick one; may pick a stale copy, so prefer static roots) or '@<hex address>'.", json!({}), &[]),
         tool("unity_classes", "Unity: search class names (all assemblies). Shows the assembly and how many static fields each has.",
             json!({"query": s("part of a class name, e.g. 'Save', 'Player', 'Inventory'"), "limit": n("max results, default 60")}), &["query"]),
         tool("unity_list", "Unity: fields of the object/struct/class statics at a path, with types and values. Arrays and List<T> show their elements as [i]. Example: 'GameRoot.Instance._data'. Selectors: [field.path=Value] picks the first element whose field shows Value.",
@@ -193,7 +193,7 @@ pub fn run_bridge() {
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "memtamer", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "memtamer is the user's game trainer. Only use it on single-player/co-op games without anti-cheat (memtamer enforces this). Start with `status`. For Unreal Engine games prefer ue_roots/ue_search/ue_list over raw scanning; for games with embedded Python (status shows a Python reader) use py_roots/py_find/py_list/py_search. For Unity IL2CPP games (status shows a Unity reader) use unity_roots/unity_classes/unity_search/unity_list and unity_add_to_table. Writes need the user's approval in the memtamer window, so tell the user when you request one."
+                "instructions": "memtamer is the user's game trainer. Only use it on single-player/co-op games without anti-cheat (memtamer enforces this). Start with `status`. For Unreal Engine games prefer ue_roots/ue_search/ue_list over raw scanning; for games with embedded Python (status shows a Python reader) use py_roots/py_find/py_list/py_search. For Unity games (status shows a Unity reader) use unity_roots/unity_classes/unity_search/unity_list and unity_add_to_table. Writes need the user's approval in the memtamer window, so tell the user when you request one."
             })),
             "ping" => Some(json!({})),
             "tools/list" => Some(json!({"tools": tool_list()})),

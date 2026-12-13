@@ -1,4 +1,4 @@
-//! Unity tab: browse an IL2CPP game's classes and objects by name.
+//! Unity tab: browse a Unity game's classes and objects by name.
 
 use crate::mem::Process;
 use crate::unity::{without_scan, Node, UnityCtx, UnityState};
@@ -42,7 +42,7 @@ impl UnityView {
             Ok(u) => u,
             Err(e) => {
                 ui.label(RichText::new(e).color(Color32::LIGHT_RED));
-                ui.label("This tab is for Unity games built with IL2CPP (they ship a GameAssembly.dll).");
+                ui.label("This tab is for 64-bit Unity games, both IL2CPP and Mono builds.");
                 if ui.button("⟳ Retry").clicked() {
                     state.reset();
                 }
